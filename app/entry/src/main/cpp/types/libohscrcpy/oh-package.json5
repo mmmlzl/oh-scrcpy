@@ -1,0 +1,6 @@
+{
+  "name": "libohscrcpy.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "OHScrcpy native server core (NAPI)"
+}

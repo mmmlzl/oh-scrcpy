@@ -1,0 +1,8 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "ohscrcpy-hap",
+  "version": "1.0.0",
+  "description": "OHScrcpy server HAP (native .so + NAPI shell)",
+  "dependencies": {},
+  "devDependencies": {}
+}

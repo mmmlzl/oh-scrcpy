@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 本地产物
+output/
+server/build/
+dist/
+build/
+*.log
+*.hap
+
+# 打包产物（脚本默认输出到项目主目录）
+OHScrcpy.exe
+
+# IDE
+.vscode/
+.idea/
+
+# DevEco / OpenHarmony 本地产物与签名材料
+app/.sign/
+.hvigor/
+oh_modules/
+.cxx/

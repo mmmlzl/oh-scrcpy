@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "OHScrcpy server entry module",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "libohscrcpy.so": "file:./src/main/cpp/types/libohscrcpy"
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "OHScrcpy 设备端服务（原生 .so）"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "OHScrcpy Server"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "OHScrcpy Server"
+    },
+    {
+      "name": "reason_microphone",
+      "value": "采集设备音频并同步到电脑（投屏）"
+    },
+    {
+      "name": "reason_datasync",
+      "value": "与电脑保持投屏连接（长时任务）"
+    },
+    {
+      "name": "ax_service_label",
+      "value": "OHScrcpy 远程操作"
+    },
+    {
+      "name": "ax_service_desc",
+      "value": "允许电脑端在手机屏幕上点击/滑动（需手动启用一次）"
+    }
+  ]
+}

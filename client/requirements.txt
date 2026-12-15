@@ -1,0 +1,8 @@
+numpy>=1.19
+opencv-python>=4.5
+pynput>=1.7
+# 音频播放（0x04/0x05）。缺失时音频自动禁用，视频不受影响。
+sounddevice>=0.4.6
+# 默认解码后端（in-process 直解，延迟显著低于 ffmpeg 管道）。
+# 缺失时 create_decoder 自动回退 ffmpeg 子进程。
+av>=10.0
