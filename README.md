@@ -479,3 +479,9 @@ python client/main.py --input-backend hdc   # 或 GUI「部署方式」选 "HAP�
 
 - [doc/修改记录.md](doc/修改记录.md)
 - [doc/功能列表.md](doc/功能列表.md)
+
+## 开源许可
+
+本项目采用 [MIT License](LICENSE) 开源（Copyright (c) 2026 devilCat）。
+
+内置第三方资产 `client/assets/hmdriver2_uitest_agent_v1.1.0.so` 来自 [hmdriver2](https://github.com/codematrixer/hmdriver2)（MIT），许可全文见 `client/assets/LICENSE-hmdriver2.txt`。
