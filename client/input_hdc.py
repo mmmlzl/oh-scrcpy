@@ -461,6 +461,12 @@ class HdcInput(object):
         ty = int(round(sy2 * (h - 1)))
         if fx == tx and fy == ty:
             return
+        if fy == ty:
+            direction = "向右" if tx > fx else "向左"
+        else:
+            direction = "向下" if ty > fy else "向上"
+        log.info("滚轮手势: 手指%s (%d,%d)->(%d,%d) speed=%d",
+                 direction, fx, fy, tx, ty, _SCROLL_SPEED)
         self._enqueue(("swipe", fx, fy, tx, ty, _SCROLL_SPEED, False))
 
     def _warn_once(self, tag, message):

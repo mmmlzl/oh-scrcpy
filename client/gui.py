@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from PySide6.QtCore import (
         QByteArray,
+        QEvent,
         QObject,
         QRect,
         Qt,
@@ -80,12 +81,13 @@ import numpy as np
 
 import check_device
 import device_link
+import log_collector
 import protocol
 import server_ctl
 from audio_player import AudioPlayer
 from decoder import DecodeError, create_decoder
 from input_capture import _CHAR_TO_EVDEV
-from mouse_hook import MouseSideButtonWatcher
+from mouse_hook import MouseSideButtonWatcher, get_window_rect
 from session import SessionHooks, SessionRunner
 
 log = logging.getLogger("ohscrcpy.gui")
@@ -107,7 +109,27 @@ RECOMMENDED_BITRATE_KBPS = 10000
 BITRATE_MAX_KBPS = 100000
 BITRATE_HINT_TIP = (
     "真机实测：编码器接受上限 100 Mbps（128 Mbps 被拒）；"
-    "无线链路实测持续约 13~17 Mbps，建议 10000 Kbps")
+    "无线链路实测持续约 13~17 Mbps，建议 10000 Kbps。"
+    "连接后按端到端延迟自动调整实际码率，此处为目标上限")
+
+# 码率自适应：设备编码器是 CBR，目标的 20 Mbps 远超无线链路 13~17 Mbps，
+# 一连接就会顶满链路积压。按端到端 p50 下调（乘性）、健康时慢速试探上调。
+# 下调记住上限（不再爬回出问题的档位）；降档后 p50 无明显改善则判定
+# 瓶颈不在带宽，冻结自动调整（保持当前码率）。
+AUTO_BITRATE_WIRELESS_START_KBPS = 6000  # 无线连接初始值，留链路余量
+AUTO_BITRATE_MIN_KBPS = 1500             # 下限（floor = min(本值, 目标)）
+AUTO_BITRATE_HIGH_MS = 200.0             # 端到端 p50 ≥ 此值 → 下调
+AUTO_BITRATE_PANIC_MS = 400.0            # 更高 → 更狠下调
+AUTO_BITRATE_LOW_MS = 120.0              # ≤ 此值视为健康，允许试探上调
+AUTO_BITRATE_DEC_RATIO = 0.6
+AUTO_BITRATE_PANIC_RATIO = 0.5
+AUTO_BITRATE_UP_RATIO = 1.25
+AUTO_BITRATE_HOLD_S = 5.0                # 变更后冷却，等积压排空
+AUTO_BITRATE_UP_AFTER_S = 4.0            # 连续健康满此秒数才上调一档
+AUTO_BITRATE_MIN_SAMPLES = 3             # 本秒样本不足不决策（静止画面约 7fps）
+AUTO_BITRATE_MAX_SANE_MS = 5000.0        # 过滤明显异常样本
+AUTO_BITRATE_CEIL_RATIO = 0.85           # 下调后学到上限 = 旧值×此比例
+AUTO_BITRATE_NO_EFFECT_RATIO = 0.75      # 降档后 p50 改善不足此比例 → 冻结
 
 QT_KEY_TO_EVDEV = {
     Qt.Key_Escape: 1, Qt.Key_Tab: 15, Qt.Key_Space: 57,
@@ -278,6 +300,7 @@ class Bridge(QObject):
     disconnected = Signal(object)
     connect_failed = Signal(str)
     sidebtn_toggle = Signal()
+    wheel_input = Signal(int, int, int, int)  # hook 线程 → GUI：x,y,横向,delta
     frame_ready = Signal()
     tray_msg = Signal(str, str)
 
@@ -795,9 +818,28 @@ class MainWindow(QMainWindow):
         self._last_autostart = 0.0
         self._last_tray_msg = 0.0
         self._autostart_lock = threading.Lock()
+        # 按端到端延迟自适应码率：spinbox 值只作目标上限，不回写
+        self._auto_bitrate_kind = None
+        self._auto_bitrate_target = 0
+        self._auto_bitrate_eff = 0      # 当前下发值，0 = 未启用
+        self._auto_bitrate_hold_until = 0.0
+        self._auto_bitrate_good_since = 0.0
+        self._auto_bitrate_ceiling = 0  # 下调学到的安全上限（不爬回出问题的档位）
+        self._auto_bitrate_frozen = False
+        self._auto_bitrate_pending_down = None  # (降档前 eff, 降档前 p50)
         self.tray = None
         self._closing = False
         self._mouse_watcher = None
+        # 未聚焦滚轮：钩子线程只读这个不可变元组 (hwnd, x0, y0, x1, y1)
+        self._wheel_hook_state = None
+        self._wheel_hook_key = None
+        self._last_wheel_pos = (0.5, 0.5)
+        self._last_video_rect = None
+        # 投屏窗移动/缩放后防抖落盘，中途崩溃或被杀也不丢尺寸
+        self._geom_save_timer = QTimer(self)
+        self._geom_save_timer.setSingleShot(True)
+        self._geom_save_timer.setInterval(800)
+        self._geom_save_timer.timeout.connect(self._save_settings)
 
         self._build_ui()
         self._wire_signals()
@@ -808,13 +850,24 @@ class MainWindow(QMainWindow):
         self._init_tray()
         self._sync_tray_menu()
         self._mouse_watcher = MouseSideButtonWatcher(
-            lambda _btn: self.bridge.sidebtn_toggle.emit())
+            lambda _btn: self.bridge.sidebtn_toggle.emit(),
+            wheel_filter=self._wheel_hook_filter,
+            wheel_callback=self._emit_hook_wheel)
         if not self._mouse_watcher.start():
             self._mouse_watcher = None
+            self.wheel_unfocus_check.setEnabled(False)
+            self.wheel_unfocus_check.setToolTip(
+                "当前平台不支持全局鼠标钩子，滚轮同步可控不可用")
+        self._update_wheel_hook_state()
 
         handler = _QtLogHandler(self.bridge)
         handler.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
         logging.getLogger().addHandler(handler)
+
+        log_collector.configure(os.path.join(ROOT_DIR, "output", "logs"))
+        self.log_collector = log_collector.DeviceLogCollector()
+        self._sync_log_collector()
+        self.log_collector.start()
 
         QTimer.singleShot(50, self._probe_hdc)
 
@@ -981,6 +1034,13 @@ class MainWindow(QMainWindow):
         self.on_top_check = QCheckBox("投屏窗置顶")
         self.on_top_check.setChecked(True)
         win_form.addRow(self.on_top_check)
+        self.wheel_unfocus_check = QCheckBox("投屏时滚轮同步可控（设备+当前窗口）")
+        self.wheel_unfocus_check.setChecked(True)
+        self.wheel_unfocus_check.setToolTip(
+            "开启且投屏连接中：光标在画面上滚轮只滚设备；在其它窗口滚轮时"
+            "设备与当前窗口一起滚（光标不在画面上时设备按最后停留位置滚）；"
+            "关闭开关或断开连接即恢复常态。点击/拖动行为不变")
+        win_form.addRow(self.wheel_unfocus_check)
         side.addWidget(win_box)
 
         # audio group
@@ -1030,8 +1090,9 @@ class MainWindow(QMainWindow):
         # standalone floating screen window (visibility via console/tray/side keys)
         self.video_window = VideoWindow(self._send_control)
         self.video_window.shot_requested.connect(self._screenshot)
-        self.video_window.scroll_requested.connect(self._on_video_wheel)
+        self.video_window.scroll_requested.connect(self._on_native_video_wheel)
         self.video_window.visibility_changed.connect(self._on_video_visibility)
+        self.video_window.installEventFilter(self)
 
     def _wire_signals(self):
         self.bridge.log.connect(self._append_log)
@@ -1049,6 +1110,7 @@ class MainWindow(QMainWindow):
         self.bridge.disconnected.connect(self._on_disconnected)
         self.bridge.connect_failed.connect(self._on_connect_failed)
         self.bridge.sidebtn_toggle.connect(self._toggle_windows_visibility)
+        self.bridge.wheel_input.connect(self._on_hook_wheel)
         self.bridge.frame_ready.connect(
             self._pump_frames, Qt.ConnectionType.QueuedConnection)
         self.bridge.tray_msg.connect(self._on_tray_msg)
@@ -1067,6 +1129,7 @@ class MainWindow(QMainWindow):
         self.volume_spin.valueChanged.connect(self._on_volume_changed)
         self.opacity_slider.valueChanged.connect(self._on_opacity_changed)
         self.opacity_spin.valueChanged.connect(self._on_opacity_changed)
+        self.wheel_unfocus_check.toggled.connect(self._on_wheel_unfocus_toggled)
         self.on_top_check.toggled.connect(self._on_on_top_toggled)
 
     # ------------------------------------------------------------------
@@ -1113,14 +1176,32 @@ class MainWindow(QMainWindow):
         self.opacity_slider.setValue(max(30, min(100, int(
             s.get("video_opacity", 100)))))
         self.on_top_check.setChecked(bool(s.get("video_on_top", True)))
+        self.wheel_unfocus_check.setChecked(
+            bool(s.get("wheel_unfocused", True)))
         if self.video_window is not None:
-            if s.get("video_layout_v2"):
+            self._last_video_rect = s.get("video_rect")
+            restored = self._restore_video_rect(self._last_video_rect)
+            if not restored and s.get("video_layout_v2"):
                 restored = self._restore_geometry(
                     self.video_window, s.get("video_geometry"))
-                self._video_auto_size_pending = not restored
-            else:
-                # 小窗改造前的 900x700 几何不再沿用，等首个 0x02 自动定尺寸
-                self._video_auto_size_pending = True
+            # 小窗改造前的 900x700 几何不再沿用，等首个 0x02 自动定尺寸
+            self._video_auto_size_pending = not restored
+
+    def _restore_video_rect(self, rect):
+        if not rect:
+            return False
+        try:
+            x, y, w, h = (int(v) for v in rect)
+        except (TypeError, ValueError):
+            return False
+        if w < 200 or h < 150:
+            return False
+        target = QRect(x, y, w, h)
+        for screen in QApplication.screens():
+            if screen.availableGeometry().intersects(target):
+                self.video_window.setGeometry(target)
+                return True
+        return False
 
     def _restore_geometry(self, widget, encoded):
         if not encoded:
@@ -1141,6 +1222,12 @@ class MainWindow(QMainWindow):
         return False
 
     def _save_settings(self):
+        video_rect = self._last_video_rect
+        if (self.video_window is not None
+                and not self.video_window.isFullScreen()):
+            g = self.video_window.geometry()
+            video_rect = [g.x(), g.y(), g.width(), g.height()]
+            self._last_video_rect = video_rect
         data = {
             "wireless": self.wireless_edit.text().strip(),
             "hdc": self.hdc_edit.text().strip(),
@@ -1159,7 +1246,9 @@ class MainWindow(QMainWindow):
             "volume": self.volume_slider.value(),
             "video_opacity": self.opacity_slider.value(),
             "video_on_top": self.on_top_check.isChecked(),
+            "wheel_unfocused": self.wheel_unfocus_check.isChecked(),
             "video_layout_v2": True,
+            "video_rect": video_rect,
             "main_geometry": bytes(self.saveGeometry().toBase64()).decode("ascii"),
             "video_geometry": bytes(
                 self.video_window.saveGeometry().toBase64()
@@ -1176,7 +1265,18 @@ class MainWindow(QMainWindow):
     # small helpers
     # ------------------------------------------------------------------
     def _append_log(self, text):
-        self.log_view.appendPlainText(text)
+        self.log_view.appendPlainText("[%s] %s" % (time.strftime("%H:%M:%S"), text))
+        # 落盘侧自带完整日期时间前缀，这里传原文避免双重时间戳
+        log_collector.append_client_log(text)
+
+    def _sync_log_collector(self):
+        collector = getattr(self, "log_collector", None)
+        if collector is None:
+            return
+        serial = (self._deployed_target or self._selected_target()
+                  or self._selected_usb_serial())
+        collector.update_config(
+            hdc=self._hdc(), wireless=self._wireless_addr(), serial=serial)
 
     def _set_busy(self, busy):
         self._busy = busy
@@ -1267,6 +1367,13 @@ class MainWindow(QMainWindow):
             return bool(self.hdc_input.send_frame(data))
         return bool(self.runner and self.runner.send(data))
 
+    def _on_native_video_wheel(self, nx, ny, tx, ty):
+        # 钩子激活时滚轮已由钩子路径注入（画面外放行会再落到聚焦的投屏窗），
+        # 原生 wheelEvent 一律忽略防双注入；钩子未激活才走原生转发
+        if self._wheel_hook_state is not None:
+            return
+        self._on_video_wheel(nx, ny, tx, ty)
+
     def _on_video_wheel(self, nx, ny, tx, ty):
         """投屏窗滚轮 → 设备滚动：HAP 走 uitest swipe；二进制合成为触摸滑动。"""
         if not self._session_connected or self._closing:
@@ -1287,6 +1394,93 @@ class MainWindow(QMainWindow):
                 (protocol.CMD_TOUCH_MOVE, x2, y2),
                 (protocol.CMD_TOUCH_UP, x2, y2)):
             self._send_control(protocol.Protocol.control_touch(cmd, x, y))
+
+    # -- 未聚焦滚轮（低层鼠标钩子） --------------------------------------
+
+    def _on_wheel_unfocus_toggled(self, _checked):
+        self._update_wheel_hook_state()
+
+    def _wheel_hook_filter(self, x, y):
+        """钩子线程调用：返回 (hwnd, swallow)；0=完全放行。
+
+        画面内吞掉滚轮只滚设备；画面外注入设备但放行，同步滚当前窗口。
+        """
+        state = self._wheel_hook_state
+        if state is None:
+            return 0
+        hwnd, x0, y0, x1, y1 = state
+        inside = x0 <= x <= x1 and y0 <= y <= y1
+        return (hwnd, inside)
+
+    def _emit_hook_wheel(self, x, y, horizontal, delta):
+        self.bridge.wheel_input.emit(int(x), int(y), int(horizontal), int(delta))
+
+    def _update_wheel_hook_state(self):
+        """缓存投屏画面内容区（物理像素）供钩子线程命中；不可用时置 None。"""
+        state = None
+        if (self._mouse_watcher is not None
+                and self.wheel_unfocus_check.isChecked()
+                and self._session_connected
+                and self.video_window is not None
+                and self.video_window.isVisible()
+                and not self._closing):
+            video = self.video_window.video
+            pw, ph = video._src_size
+            if pw > 0 and ph > 0:
+                hwnd = int(self.video_window.winId())
+                rect = get_window_rect(hwnd)
+                if rect is not None:
+                    left, top, right, bottom = rect
+                    ww, wh = right - left, bottom - top
+                    if ww > 1 and wh > 1:
+                        scale = min(ww / float(pw), wh / float(ph))
+                        cw = max(1, int(pw * scale))
+                        ch = max(1, int(ph * scale))
+                        x0 = left + (ww - cw) // 2
+                        y0 = top + (wh - ch) // 2
+                        state = (hwnd, x0, y0, x0 + cw, y0 + ch)
+        self._wheel_hook_state = state
+
+    def _on_hook_wheel(self, x, y, horizontal, delta):
+        """GUI 线程处理钩子吞掉的滚轮：折算为手势，与原生滚轮一致。
+
+        光标在画面内按指针处滚动并记录位置；在画面外沿用最后停留位置
+        （无记录则画面中心），事件放行给当前窗口实现同步滚。
+        """
+        state = self._wheel_hook_state
+        if state is None or self.video_window is None:
+            return
+        _hwnd, x0, y0, x1, y1 = state
+        if self.video_window.video._pressed:
+            return
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            nx = min(max((x - x0) / float(max(1, x1 - x0)), 0.0), 1.0)
+            ny = min(max((y - y0) / float(max(1, y1 - y0)), 0.0), 1.0)
+            self._last_wheel_pos = (nx, ny)
+        else:
+            nx, ny = self._last_wheel_pos
+        if horizontal:
+            # WM_MOUSEHWHEEL 正值=向右；Qt angleDelta.x 取反，与其保持一致
+            dx = -(delta / 120.0)
+            dy = 0.0
+        else:
+            dx = 0.0
+            dy = delta / 120.0
+        ty = max(-WHEEL_MAX_FRAC, min(WHEEL_MAX_FRAC, dy * WHEEL_STEP_FRAC))
+        tx = max(-WHEEL_MAX_FRAC, min(WHEEL_MAX_FRAC, -dx * WHEEL_STEP_FRAC))
+        if tx == 0.0 and ty == 0.0:
+            return
+        self._on_video_wheel(nx, ny, tx, ty)
+
+    def eventFilter(self, obj, event):
+        if (obj is self.video_window
+                and event.type() in (QEvent.Type.Move, QEvent.Type.Resize,
+                                     QEvent.Type.Show, QEvent.Type.Hide)):
+            self._update_wheel_hook_state()
+            if (event.type() in (QEvent.Type.Move, QEvent.Type.Resize)
+                    and not self.video_window.isFullScreen()):
+                self._geom_save_timer.start()
+        return super().eventFilter(obj, event)
 
     def _bg(self, target, *args):
         thread = threading.Thread(target=target, args=args, daemon=True)
@@ -1337,6 +1531,7 @@ class MainWindow(QMainWindow):
     def _on_video_visibility(self, visible):
         self.btn_show_video.setText("隐藏投屏窗" if visible else "显示投屏窗")
         self._sync_tray_menu()
+        self._update_wheel_hook_state()
 
     def _on_opacity_changed(self, value):
         value = max(30, min(100, int(value)))
@@ -1371,28 +1566,144 @@ class MainWindow(QMainWindow):
         # 否则「连上后立刻 EOF」的僵尸会话永远清计数，自动拉起不会触发。
         self.video_window.set_placeholder("")
         self._show_video()
-        self._send_bitrate(self.bitrate_spin.value())
+        self._update_wheel_hook_state()
+        self._adapt_reset(kind)
         self._sync_buttons()
 
     def _on_bitrate_changed(self, value):
-        self._send_bitrate(value)
+        self._auto_bitrate_target = int(value)
+        # 手动改目标即尊重用户意图：重置学到的上限与冻结状态
+        self._auto_bitrate_ceiling = self._auto_bitrate_target
+        self._auto_bitrate_frozen = False
+        self._auto_bitrate_pending_down = None
+        if not self._session_connected or self._auto_bitrate_eff <= 0:
+            return
+        if self._auto_bitrate_target < self._auto_bitrate_eff:
+            self._adapt_apply(self._auto_bitrate_target, "目标下调")
+        # 目标调高时不立即下发（避免重新顶满链路），由 _adapt_step 试探上调
 
-    def _send_bitrate(self, kbps):
-        """把 GUI 码率框的值作为 0x11 VIDEO_PARAM 发给设备端编码器。
+    def _send_bitrate(self, kbps, note=""):
+        """把码率值作为 0x11 VIDEO_PARAM 发给设备端编码器。
 
         HAP 部署下这是码率唯一的下发途径（service.ets 默认值仅作初始值）；
         走 TCP 直连（runner.send），不能走 _send_control（HAP 下进 hdc_input）。
         """
         runner = self.runner
         if runner is None or getattr(runner, "_session", None) is None:
-            return
+            return False
         kbps = int(kbps)
         if runner.send(protocol.Protocol.set_bitrate(kbps * 1000)):
-            log.info("已下发码率 %d Kbps", kbps)
-            self.bridge.log.emit("[视频] 已下发码率 %d Kbps" % kbps)
+            msg = "已下发码率 %d Kbps" % kbps
+            if note:
+                msg += "（%s，目标 %d）" % (note, self._auto_bitrate_target)
+            log.info(msg)
+            self.bridge.log.emit("[视频] " + msg)
+            return True
+        return False
+
+    def _adapt_reset(self, kind):
+        """连接建立：无线从保守值起步，USB 直接用目标值。"""
+        target = max(1, int(self.bitrate_spin.value()))
+        self._auto_bitrate_kind = kind if kind in ("wireless", "usb") else "wireless"
+        self._auto_bitrate_target = target
+        if self._auto_bitrate_kind == "wireless":
+            eff = min(target, AUTO_BITRATE_WIRELESS_START_KBPS)
+        else:
+            eff = target
+        self._auto_bitrate_eff = eff
+        self._auto_bitrate_ceiling = target
+        self._auto_bitrate_frozen = False
+        self._auto_bitrate_pending_down = None
+        self._auto_bitrate_hold_until = time.monotonic() + 3.0
+        self._auto_bitrate_good_since = 0.0
+        self._adapt_apply(eff, "连接初始")
+
+    def _adapt_clear(self):
+        self._auto_bitrate_kind = None
+        self._auto_bitrate_target = 0
+        self._auto_bitrate_eff = 0
+        self._auto_bitrate_ceiling = 0
+        self._auto_bitrate_frozen = False
+        self._auto_bitrate_pending_down = None
+        self._auto_bitrate_hold_until = 0.0
+        self._auto_bitrate_good_since = 0.0
+
+    def _adapt_apply(self, kbps, reason):
+        kbps = int(kbps)
+        if kbps <= 0:
+            return
+        old = self._auto_bitrate_eff
+        if kbps == old and reason != "连接初始":
+            return
+        self._auto_bitrate_eff = kbps
+        note = reason if reason == "连接初始" else "%s %d→%d" % (reason, old, kbps)
+        if not self._send_bitrate(kbps, note):
+            # 会话已不在：保留状态，等断开回调清掉
+            return
+        if reason != "连接初始":
+            self._auto_bitrate_hold_until = (
+                time.monotonic() + AUTO_BITRATE_HOLD_S)
+        self._auto_bitrate_good_since = 0.0
+
+    def _adapt_step(self, p50_ms, samples):
+        """按端到端延迟调整有效码率；由 _update_stats 每秒（GUI 线程）调用。"""
+        if (not self._session_connected or self._closing
+                or self._auto_bitrate_eff <= 0 or self._auto_bitrate_target <= 0
+                or self._auto_bitrate_frozen):
+            return
+        if (p50_ms is None or samples < AUTO_BITRATE_MIN_SAMPLES
+                or p50_ms > AUTO_BITRATE_MAX_SANE_MS):
+            self._auto_bitrate_good_since = 0.0
+            return
+        now = time.monotonic()
+        if now < self._auto_bitrate_hold_until:
+            return
+        eff = self._auto_bitrate_eff
+        target = self._auto_bitrate_target
+        floor = min(AUTO_BITRATE_MIN_KBPS, target)
+        if self._auto_bitrate_pending_down is not None:
+            before_eff, before_p50 = self._auto_bitrate_pending_down
+            self._auto_bitrate_pending_down = None
+            if (p50_ms >= AUTO_BITRATE_HIGH_MS
+                    and p50_ms > before_p50 * AUTO_BITRATE_NO_EFFECT_RATIO):
+                # 降了码率延迟还没改善：瓶颈不在带宽（如解码/链路外因素），
+                # 继续下调只会牺牲画质；冻结自动调整，保持当前码率。
+                self._auto_bitrate_frozen = True
+                self._auto_bitrate_ceiling = eff
+                msg = ("降码率未改善延迟（p50 %.0f→%.0f ms，%d→%d Kbps），"
+                       "判定瓶颈不在带宽，保持 %d Kbps 不再自动调整"
+                       % (before_p50, p50_ms, before_eff, eff, eff))
+                log.info(msg)
+                self.bridge.log.emit("[视频] " + msg)
+                return
+        if p50_ms >= AUTO_BITRATE_HIGH_MS:
+            ratio = (AUTO_BITRATE_PANIC_RATIO if p50_ms >= AUTO_BITRATE_PANIC_MS
+                     else AUTO_BITRATE_DEC_RATIO)
+            new = max(floor, int(eff * ratio))
+            if new < eff:
+                self._auto_bitrate_pending_down = (eff, p50_ms)
+                self._auto_bitrate_ceiling = max(1, min(
+                    self._auto_bitrate_ceiling,
+                    int(eff * AUTO_BITRATE_CEIL_RATIO)))
+                self._adapt_apply(
+                    new, "p50 %.0f ms 偏高" % p50_ms)
+        elif (p50_ms <= AUTO_BITRATE_LOW_MS
+              and eff < min(target, self._auto_bitrate_ceiling)):
+            if self._auto_bitrate_good_since <= 0.0:
+                self._auto_bitrate_good_since = now
+            elif now - self._auto_bitrate_good_since >= AUTO_BITRATE_UP_AFTER_S:
+                new = min(target, self._auto_bitrate_ceiling,
+                          int(eff * AUTO_BITRATE_UP_RATIO))
+                if new > eff:
+                    self._adapt_apply(
+                        new, "p50 %.0f ms 健康试探上调" % p50_ms)
+        else:
+            self._auto_bitrate_good_since = 0.0
 
     def _on_disconnected(self, info):
         self._session_connected = False
+        self._adapt_clear()
+        self._update_wheel_hook_state()
         retrying = self._want_session
         if info:
             duration, rx_bytes, video_frames = info
@@ -1521,8 +1832,8 @@ class MainWindow(QMainWindow):
                 self.show()
             self.setAttribute(Qt.WA_ShowWithoutActivating, False)
             if not foreground:
-                # Windows 显示隐藏窗口默认压到前台软件上方，收到其它窗口之后
-                self.lower()
+                # 唤回时可见但不抢焦点；不能 lower()，否则会被前台最大化窗口盖住
+                self.raise_()
         if foreground:
             self.raise_()
             self.activateWindow()
@@ -1542,6 +1853,8 @@ class MainWindow(QMainWindow):
         video_visible = (
             self.video_window is not None and self.video_window.isVisible())
         if main_visible or video_visible:
+            log.info("侧键切换：隐藏两窗（投屏窗此前%s）",
+                     "可见" if video_visible else "已隐藏")
             self._video_was_visible = video_visible
             if video_visible:
                 if self.video_window.isFullScreen():
@@ -1549,6 +1862,8 @@ class MainWindow(QMainWindow):
                 self.video_window.hide()
             self.hide()
         else:
+            log.info("侧键切换：唤回窗口（主控可见不抢焦点，投屏窗%s）",
+                     "恢复" if self._video_was_visible else "保持隐藏")
             self._show_main_window(foreground=False)
             if self._video_was_visible and self.video_window is not None:
                 self._show_video()
@@ -1695,6 +2010,7 @@ class MainWindow(QMainWindow):
         wireless = self._wireless_addr()
         serial = self._selected_usb_serial()
         port = self.remote_spin.value()
+        self._sync_log_collector()
         server_args = self._build_server_args()
         hap_sig = self._hap_installed_sig
 
@@ -1767,11 +2083,13 @@ class MainWindow(QMainWindow):
         # 点击瞬间即门控：不再注入、不再重连/自动拉起、投屏窗立即关闭
         self._want_session = False
         self._session_connected = False
+        self._adapt_clear()
         self._stopping = True
         if self.stop_event is not None:
             self.stop_event.set()
         self._video_was_visible = False
         self._hide_video_window()
+        self._update_wheel_hook_state()
         self.video_window.set_placeholder("已停止")
         hap_mode = (self._hap_mode or self._deployed_mode == "hap"
                     or self._deploy_mode() == "hap")
@@ -1857,6 +2175,8 @@ class MainWindow(QMainWindow):
         self._stopping = False
         self._session_connected = False
         self._connect_fail_count = 0
+        self._update_wheel_hook_state()
+        self._sync_log_collector()
         # 在 _reset_stats 清空尺寸缓存前确保注入后端就绪（可复用上次 0x02 尺寸）
         self._ensure_input_backend()
         self._reset_stats()
@@ -1995,6 +2315,13 @@ class MainWindow(QMainWindow):
     # UI timers
     # ------------------------------------------------------------------
     def _pump_frames(self):
+        if self.video_window is not None and self.video_window.isVisible():
+            video = self.video_window.video
+            key = (video._src_size, self.video_window.width(),
+                   self.video_window.height())
+            if key != self._wheel_hook_key:
+                self._wheel_hook_key = key
+                self._update_wheel_hook_state()
         if self._video_auto_size_pending:
             with self._stats_lock:
                 fw, fh = self._frame_w, self._frame_h
@@ -2069,19 +2396,26 @@ class MainWindow(QMainWindow):
             self._lat_n = 0
             e2e = ("端到端 p50 %.0f ms" %
                    abs_delays[len(abs_delays) // 2]) if abs_delays else "端到端 --"
-            self.stats_label.setText(
-                "收包 %.0f fps | 解码 %.0f fps | %s | %dx%d"
-                % (recv_fps, dec_fps, e2e, self._frame_w, self._frame_h)
-            )
+            label = ("收包 %.0f fps | 解码 %.0f fps | %s | %dx%d"
+                     % (recv_fps, dec_fps, e2e, self._frame_w, self._frame_h))
+            if self._auto_bitrate_eff > 0:
+                label += " | 码率 %dK" % self._auto_bitrate_eff
+            self.stats_label.setText(label)
+            abs_n = len(abs_delays)
+            abs_p50 = abs_delays[abs_n // 2] if abs_n else None
         if delays:
             p50 = delays[len(delays) // 2]
             p95 = delays[min(len(delays) - 1, int(len(delays) * 0.95))]
             e2e_log = ""
-            if abs_delays:
-                e2e_log = "；端到端 p50 %.0f ms" % abs_delays[len(abs_delays) // 2]
+            if abs_p50 is not None:
+                e2e_log = "；端到端 p50 %.0f ms" % abs_p50
+            if self._auto_bitrate_eff > 0:
+                e2e_log += "；码率 %d/%d Kbps" % (
+                    self._auto_bitrate_eff, self._auto_bitrate_target)
             log.info(
                 "显示滞后（解码完成→画面更新）p50 %.0f ms / p95 %.0f ms，"
                 "本秒 %d 帧%s", p50, p95, len(delays), e2e_log)
+        self._adapt_step(abs_p50, abs_n)
         if self.audio is not None and self.audio.active:
             self.audio_label.setText(
                 "%d Hz x%d | 丢块 %d | 欠载 %d"
@@ -2165,6 +2499,11 @@ class MainWindow(QMainWindow):
         self._closing = True
         self._want_session = False
         self._session_connected = False
+        self._adapt_clear()
+        self._update_wheel_hook_state()
+        if getattr(self, "log_collector", None) is not None:
+            self.log_collector.stop()
+            self.log_collector = None
         if self.stop_event is not None:
             self.stop_event.set()
         if self._mouse_watcher is not None:
@@ -2173,6 +2512,7 @@ class MainWindow(QMainWindow):
         if self.hdc_input is not None:
             self.hdc_input.close()
             self.hdc_input = None
+        self._geom_save_timer.stop()
         self._save_settings()
         if self.audio is not None:
             self.audio.close()

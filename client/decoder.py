@@ -402,10 +402,15 @@ class PyAvDecoder(object):
                     # close() 后仍有效，F12 截图时再转全分辨率。
                     if target is not None:
                         if (frame.width, frame.height) != target:
-                            # PyAV 默认 BILINEAR，4~5 倍缩小会丢笔画；LANCZOS 保文字清晰度
+                            # 实测 1260x2720→340x734：LANCZOS 38ms/帧（26fps）
+                            # 低于设备 44~60fps 产出会积压出秒级延迟；AREA 7ms/帧
+                            # （140fps）且清晰度接近 LANCZOS。上采样时用 BILINEAR。
+                            down = (target[0] < frame.width
+                                    or target[1] < frame.height)
                             image = frame.reformat(
                                 width=target[0], height=target[1],
-                                format="bgr24", interpolation="LANCZOS",
+                                format="bgr24",
+                                interpolation="AREA" if down else "BILINEAR",
                             ).to_ndarray()
                         else:
                             image = frame.to_ndarray(format="bgr24")
