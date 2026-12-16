@@ -25,30 +25,13 @@ import time
 import numpy as np
 import cv2
 
+from protocol import nal_is_idr
+
 log = logging.getLogger("ohscrcpy.decoder")
 
 
 class DecodeError(Exception):
     pass
-
-
-def _nal_is_idr(data):
-    """按 Annex-B NAL 类型识别 IDR。
-
-    实测部分 HarmonyOS 编码器不置 AVCODEC_BUFFER_FLAGS_SYNC_FRAME，
-    设备侧 keyframe 标志可能恒为 0；不能只在标志为真时才补 SPS/PPS，
-    否则 ffmpeg 永远拿不到参数集，表现为黑屏。
-    """
-    i = 0
-    n = len(data)
-    while i + 3 < n:
-        j = data.find(b"\x00\x00\x01", i)
-        if j < 0 or j + 3 >= n:
-            return False
-        if (data[j + 3] & 0x1F) == 5:
-            return True
-        i = j + 3
-    return False
 
 
 def _with_start_code(nal):
@@ -212,7 +195,7 @@ class H264Decoder(object):
                 return
             self.latest_pts = int(pts_ms)
             payload = data
-            if (keyframe or _nal_is_idr(data)) and self._sps and self._pps:
+            if (keyframe or nal_is_idr(data)) and self._sps and self._pps:
                 payload = (_with_start_code(self._sps)
                            + _with_start_code(self._pps) + data)
             try:
@@ -226,6 +209,18 @@ class H264Decoder(object):
     def get_frame(self):
         with self._frame_lock:
             return self._latest
+
+    def reset(self):
+        """丢弃解码器内部残留状态并重启后端（跳帧后重新对齐用）。"""
+        with self._proc_lock:
+            if self._proc is None:
+                return
+            self._stop_and_join_locked()
+            with self._frame_lock:
+                self._latest = None
+                self.latest_pts = None
+            if self._w > 0 and self._h > 0:
+                self._spawn_locked()
 
     def close(self):
         with self._proc_lock:
@@ -433,11 +428,27 @@ class PyAvDecoder(object):
             self._pps = bytes(pps)
             self._w = int(width)
             self._h = int(height)
-            self._ctx = self._av.CodecContext.create("h264", "r")
-            try:
-                self._ctx.thread_count = 1
-            except (AttributeError, ValueError):
-                pass
+            self._ctx = self._new_context()
+            with self._frame_lock:
+                self._latest = None
+                self._last_frame_ref = None
+                self.latest_pts = None
+
+    def _new_context(self):
+        ctx = self._av.CodecContext.create("h264", "r")
+        try:
+            ctx.thread_count = 1
+        except (AttributeError, ValueError):
+            pass
+        return ctx
+
+    def reset(self):
+        """重新创建解码上下文并丢弃残留帧（跳帧后重新对齐用）。"""
+        with self._lock:
+            if self._ctx is None:
+                return
+            self._ctx = self._new_context()
+            self._err_reported = False
             with self._frame_lock:
                 self._latest = None
                 self._last_frame_ref = None
@@ -450,7 +461,7 @@ class PyAvDecoder(object):
             if self._ctx is None:
                 return
             payload = data
-            if (keyframe or _nal_is_idr(data)) and self._sps and self._pps:
+            if (keyframe or nal_is_idr(data)) and self._sps and self._pps:
                 payload = (_with_start_code(self._sps)
                            + _with_start_code(self._pps) + data)
             pkt = self._av.Packet(bytes(payload))

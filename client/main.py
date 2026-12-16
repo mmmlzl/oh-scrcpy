@@ -99,6 +99,10 @@ class ClientApp(SessionHooks):
         self._note_frame(pts_ms)
         self.decoder.feed(data, bool(flags & protocol.FLAG_KEYFRAME), pts_ms)
 
+    def on_video_reset(self):
+        if self.decoder is not None:
+            self.decoder.reset()
+
     def on_audio_config(self, sample_rate, channels, fmt):
         if self.audio is None:
             return

@@ -127,7 +127,7 @@ AUTO_BITRATE_UP_RATIO = 1.25
 AUTO_BITRATE_HOLD_S = 5.0                # 变更后冷却，等积压排空
 AUTO_BITRATE_UP_AFTER_S = 4.0            # 连续健康满此秒数才上调一档
 AUTO_BITRATE_MIN_SAMPLES = 3             # 本秒样本不足不决策（静止画面约 7fps）
-AUTO_BITRATE_MAX_SANE_MS = 5000.0        # 过滤明显异常样本
+AUTO_BITRATE_MAX_SANE_MS = 60000.0       # 校准可信后按真实帧龄统计，仅防明显异常
 AUTO_BITRATE_CEIL_RATIO = 0.85           # 下调后学到上限 = 旧值×此比例
 AUTO_BITRATE_NO_EFFECT_RATIO = 0.75      # 降档后 p50 改善不足此比例 → 冻结
 
@@ -568,6 +568,10 @@ class _Hooks(SessionHooks):
     def on_video_frame(self, flags, pts_ms, data):
         self.win.on_video_frame(flags, pts_ms, data)
 
+    def on_video_reset(self):
+        if self.win.decoder is not None:
+            self.win.decoder.reset()
+
     def on_audio_config(self, rate, channels, fmt):
         self.win.on_audio_config(rate, channels, fmt)
 
@@ -817,9 +821,7 @@ class MainWindow(QMainWindow):
         self._first_recv_mono = None
         self._lat_sum = 0.0
         self._lat_n = 0
-        self._latest_pts = None
         self._show_delays = []
-        self._abs_delays = []
         self._last_stats_t = time.monotonic()
         self._frame_w = 0
         self._frame_h = 0
@@ -1669,7 +1671,7 @@ class MainWindow(QMainWindow):
                 time.monotonic() + AUTO_BITRATE_HOLD_S)
         self._auto_bitrate_good_since = 0.0
 
-    def _adapt_step(self, p50_ms, samples):
+    def _adapt_step(self, p50_ms, samples, skipping=False):
         """按端到端延迟调整有效码率；由 _update_stats 每秒（GUI 线程）调用。"""
         if (not self._session_connected or self._closing
                 or self._auto_bitrate_eff <= 0 or self._auto_bitrate_target <= 0
@@ -1685,7 +1687,14 @@ class MainWindow(QMainWindow):
         eff = self._auto_bitrate_eff
         target = self._auto_bitrate_target
         floor = min(AUTO_BITRATE_MIN_KBPS, target)
-        if self._auto_bitrate_pending_down is not None:
+        if skipping:
+            # 追帧中积压仍在排空（刚降档也未必见效）：不评估降档效果、
+            # 不冻结，按高延迟继续降档。
+            self._auto_bitrate_pending_down = None
+            self._auto_bitrate_good_since = 0.0
+            if p50_ms < AUTO_BITRATE_HIGH_MS:
+                return
+        elif self._auto_bitrate_pending_down is not None:
             before_eff, before_p50 = self._auto_bitrate_pending_down
             self._auto_bitrate_pending_down = None
             if (p50_ms >= AUTO_BITRATE_HIGH_MS
@@ -1705,12 +1714,14 @@ class MainWindow(QMainWindow):
                      else AUTO_BITRATE_DEC_RATIO)
             new = max(floor, int(eff * ratio))
             if new < eff:
-                self._auto_bitrate_pending_down = (eff, p50_ms)
+                if not skipping:
+                    self._auto_bitrate_pending_down = (eff, p50_ms)
                 self._auto_bitrate_ceiling = max(1, min(
                     self._auto_bitrate_ceiling,
                     int(eff * AUTO_BITRATE_CEIL_RATIO)))
                 self._adapt_apply(
-                    new, "p50 %.0f ms 偏高" % p50_ms)
+                    new, ("追帧 p50 %.0f ms 偏高" if skipping
+                          else "p50 %.0f ms 偏高") % p50_ms)
         elif (p50_ms <= AUTO_BITRATE_LOW_MS
               and eff < min(target, self._auto_bitrate_ceiling)):
             if self._auto_bitrate_good_since <= 0.0:
@@ -2333,7 +2344,6 @@ class MainWindow(QMainWindow):
                 log.warning("先收到视频帧后收到配置包，帧被丢弃（解码器未就绪）")
                 self._warned_no_config = True
             return
-        self._latest_pts = pts_ms
         self._note_frame(pts_ms)
         self.decoder.feed(data, bool(flags & protocol.FLAG_KEYFRAME), pts_ms)
         self.bridge.frame_ready.emit()
@@ -2403,17 +2413,8 @@ class MainWindow(QMainWindow):
         self._last_frame = frame
         if self.video_window is not None and self.video_window.isVisible():
             self.video_window.set_frame(frame)
-            runner = self.runner
-            abs_ms = None
-            pts = getattr(self.decoder, "latest_pts", None) or self._latest_pts
-            if (runner is not None and runner.dev_offset is not None
-                    and pts):
-                abs_ms = (
-                    now * 1000.0 - (pts + runner.dev_offset * 1000.0))
             with self._stats_lock:
                 self._show_delays.append(show_delay_ms)
-                if abs_ms is not None and abs_ms >= 0.0:
-                    self._abs_delays.append(abs_ms)
 
     def _auto_size_video_window(self, fw, fh):
         if self.video_window is None:
@@ -2488,22 +2489,24 @@ class MainWindow(QMainWindow):
             dec_fps = (dec_total - self._last_dec_count) / elapsed
             delays = sorted(self._show_delays)
             self._show_delays = []
-            abs_delays = sorted(self._abs_delays)
-            self._abs_delays = []
             self._last_stats_t = now
             self._last_recv_count = self._recv_count
             self._last_dec_count = dec_total
             self._lat_sum = 0.0
             self._lat_n = 0
-            e2e = ("端到端 p50 %.0f ms" %
-                   abs_delays[len(abs_delays) // 2]) if abs_delays else "端到端 --"
+            # 端到端帧龄取会话层全部收帧（含追帧丢弃的帧），不再只取已显示帧
+            runner = self.runner
+            ages = sorted(runner.take_video_ages()) if runner is not None else []
+            skipping = bool(runner is not None and runner.video_skipping)
+            abs_n = len(ages)
+            abs_p50 = ages[abs_n // 2] if abs_n else None
+            e2e = ("端到端 p50 %.0f ms" % abs_p50
+                   if abs_p50 is not None else "端到端 --")
             label = ("收包 %.0f fps | 解码 %.0f fps | %s | %dx%d"
                      % (recv_fps, dec_fps, e2e, self._frame_w, self._frame_h))
             if self._auto_bitrate_eff > 0:
                 label += " | 码率 %dK" % self._auto_bitrate_eff
             self.stats_label.setText(label)
-            abs_n = len(abs_delays)
-            abs_p50 = abs_delays[abs_n // 2] if abs_n else None
         if delays:
             p50 = delays[len(delays) // 2]
             p95 = delays[min(len(delays) - 1, int(len(delays) * 0.95))]
@@ -2516,7 +2519,7 @@ class MainWindow(QMainWindow):
             log.info(
                 "显示滞后（解码完成→画面更新）p50 %.0f ms / p95 %.0f ms，"
                 "本秒 %d 帧%s", p50, p95, len(delays), e2e_log)
-        self._adapt_step(abs_p50, abs_n)
+        self._adapt_step(abs_p50, abs_n, skipping)
         if self.audio is not None and self.audio.active:
             self.audio_label.setText(
                 "%d Hz x%d | 丢块 %d | 欠载 %d"

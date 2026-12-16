@@ -237,3 +237,22 @@ class Protocol(object):
             raise ProtocolError("display info payload truncated")
         width, height, rotation = struct.unpack_from(">III", payload, 0)
         return width, height, rotation
+
+
+def nal_is_idr(data):
+    """按 Annex-B NAL 类型识别 IDR。
+
+    实测部分 HarmonyOS 编码器不置 AVCODEC_BUFFER_FLAGS_SYNC_FRAME，
+    设备侧 keyframe 标志可能恒为 0；不能只在标志为真时才补 SPS/PPS，
+    否则 ffmpeg 永远拿不到参数集，表现为黑屏。
+    """
+    i = 0
+    n = len(data)
+    while i + 3 < n:
+        j = data.find(b"\x00\x00\x01", i)
+        if j < 0 or j + 3 >= n:
+            return False
+        if (data[j + 3] & 0x1F) == 5:
+            return True
+        i = j + 3
+    return False

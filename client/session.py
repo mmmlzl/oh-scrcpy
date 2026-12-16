@@ -11,6 +11,7 @@ backoff, fport re-checked every cycle, the process never crashes on
 ordinary network errors.
 """
 
+import collections
 import logging
 import socket
 import struct
@@ -21,6 +22,88 @@ import device_link
 import protocol
 
 log = logging.getLogger("ohscrcpy.session")
+
+# 追帧跳过（直接跳到直播画面）：帧到达时的年龄（设备采集时刻→到达客户端）
+# 超过 ENTER 判定画面积压，只放行关键帧，直到关键帧年龄 ≤ RESUME 才恢复。
+VIDEO_GATE_ENTER_MS = 500.0
+VIDEO_GATE_RESUME_MS = 250.0
+# 帧龄可信范围：超出多半是时间戳口径不一致（如 --fake 流 pts 从 0 起）
+VIDEO_GATE_SANE_MIN_MS = -2000.0
+VIDEO_GATE_SANE_MAX_MS = 60000.0
+
+
+class VideoLagGate(object):
+    """延迟积压时丢非关键帧直接跳到直播画面（接收线程独占）。
+
+    H.264 的 P 帧依赖前面的参考帧，不能只丢中间帧直接解最新一帧，所以
+    按 GOP 跳：丢弃非关键帧，关键帧照常解码（逐 GOP 向直播推进），关键帧
+    年龄降到 RESUME 以下后恢复逐帧解码。进入跳过时要求调用方 reset 一次
+    解码器，清掉解码管线里可能残留的旧帧。
+    """
+
+    LIVE = 0
+    SKIPPING = 1
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.mode = self.LIVE
+        self.trusted = False
+        self.last_pts = None
+        self.skipped = 0
+        self.max_age = 0.0
+        self._episode_t0 = 0.0
+        self._reset_pending = False
+
+    def consume_reset(self):
+        pending = self._reset_pending
+        self._reset_pending = False
+        return pending
+
+    @staticmethod
+    def _is_key(flags, data):
+        return bool(flags & protocol.FLAG_KEYFRAME) or protocol.nal_is_idr(data)
+
+    def offer(self, flags, pts_ms, data, age_ms):
+        """返回 True 表示本帧交给解码器，False 表示丢弃。"""
+        if age_ms is None:
+            return True
+        if self.last_pts is not None and pts_ms + 2000 < self.last_pts:
+            # PTS 回退：按流/时间基重启处理，重新走校准信任
+            self.trusted = False
+            self.mode = self.LIVE
+            self._reset_pending = False
+        self.last_pts = pts_ms
+        if not self.trusted:
+            if not (VIDEO_GATE_SANE_MIN_MS <= age_ms <= VIDEO_GATE_SANE_MAX_MS):
+                return True
+            self.trusted = True
+        age = max(0.0, min(age_ms, VIDEO_GATE_SANE_MAX_MS))
+        if self.mode == self.LIVE:
+            if age <= VIDEO_GATE_ENTER_MS:
+                return True
+            self.mode = self.SKIPPING
+            self.skipped = 0
+            self.max_age = age
+            self._episode_t0 = time.monotonic()
+            self._reset_pending = True
+            log.info(
+                "画面积压（帧龄 %.0f ms 超过 %.0f ms），丢弃到下一关键帧以跳到直播画面",
+                age, VIDEO_GATE_ENTER_MS,
+            )
+        if age > self.max_age:
+            self.max_age = age
+        if not self._is_key(flags, data):
+            self.skipped += 1
+            return False
+        if age <= VIDEO_GATE_RESUME_MS:
+            log.info(
+                "已跳到直播画面：跳过 %d 帧，最长帧龄 %.0f ms，用时 %.2f s",
+                self.skipped, self.max_age, time.monotonic() - self._episode_t0,
+            )
+            self.mode = self.LIVE
+        return True
 
 
 class RemoteSession(object):
@@ -87,6 +170,10 @@ class SessionHooks(object):
         """显示逻辑尺寸与旋转角（0x06）。"""
         pass
 
+    def on_video_reset(self):
+        """跳帧追直播：本次放行的帧之前需重置解码器，清掉残留旧帧。"""
+        pass
+
 
 class SessionRunner(object):
     def __init__(self, stop_event, hooks, hdc=None, serial=None,
@@ -104,7 +191,12 @@ class SessionRunner(object):
         # 心跳 RTT 观测与设备时钟校准（心跳 payload 前 8B 为设备单调毫秒）
         self._hb_sent = 0.0
         self._rtt = []
+        self._offset_samples = collections.deque(maxlen=15)
         self.dev_offset = None
+        # 追帧跳过与视频帧龄采样（GUI 用 take_video_ages 每秒取走）
+        self._gate = VideoLagGate()
+        self._ages = collections.deque(maxlen=600)
+        self._ages_lock = threading.Lock()
         # 上一次会话的存活信息：(时长s, 收到字节数, 视频帧数)；
         # GUI 用它区分「正常断开」与「连上即断的僵尸会话」。
         self.last_session = None
@@ -114,6 +206,29 @@ class SessionRunner(object):
     def send(self, data):
         session = self._session
         return bool(session and session.send(data))
+
+    def take_video_ages(self):
+        """取走并清空已收到的视频帧年龄样本（毫秒，含被追帧跳过的帧）。"""
+        with self._ages_lock:
+            samples = list(self._ages)
+            self._ages.clear()
+        return samples
+
+    @property
+    def video_skipping(self):
+        """当前是否在跳帧追直播（只放行关键帧）。"""
+        return self._gate.mode == VideoLagGate.SKIPPING
+
+    def _reset_session_state(self):
+        # 校准/闸门/采样按会话隔离：重连后设备单调钟可能已停摆过一段，
+        # 沿用旧会话的偏差会让帧龄与端到端延迟全部失真。
+        self.dev_offset = None
+        self._hb_sent = 0.0
+        self._rtt = []
+        self._offset_samples.clear()
+        self._gate.reset()
+        with self._ages_lock:
+            self._ages.clear()
 
     def run(self):
         backoff = [1.0]
@@ -155,6 +270,7 @@ class SessionRunner(object):
                 pass
             session = RemoteSession(sock)
             self._session = session
+            self._reset_session_state()
             log.info("已连接 localhost:%d（%s）", self.local_port, kind)
             backoff[0] = 1.0
             try:
@@ -278,7 +394,7 @@ class SessionRunner(object):
             flags, pts_ms, data = protocol.Protocol.parse_video_frame(
                 pkt.payload
             )
-            self.hooks.on_video_frame(flags, pts_ms, data)
+            self._dispatch_video_frame(flags, pts_ms, data)
             return
         if pkt.type == protocol.PKT_AUDIO_CONFIG:
             rate, channels, fmt = protocol.Protocol.parse_audio_config(
@@ -303,6 +419,19 @@ class SessionRunner(object):
         log.warning("未知包类型 0x%02x（payload %d B），已忽略",
                     pkt.type, len(pkt.payload))
 
+    def _dispatch_video_frame(self, flags, pts_ms, data):
+        age_ms = None
+        if self.dev_offset is not None:
+            age_ms = (time.monotonic() - self.dev_offset) * 1000.0 - pts_ms
+        deliver = self._gate.offer(flags, pts_ms, data, age_ms)
+        if self._gate.consume_reset():
+            self.hooks.on_video_reset()
+        if self._gate.trusted and age_ms is not None and age_ms >= 0.0:
+            with self._ages_lock:
+                self._ages.append(age_ms)
+        if deliver:
+            self.hooks.on_video_frame(flags, pts_ms, data)
+
     def _on_heartbeat(self, payload):
         now = time.monotonic()
         sent = self._hb_sent
@@ -316,9 +445,10 @@ class SessionRunner(object):
                 self._rtt = []
         if len(payload) >= 8:
             dev_ms = struct.unpack_from(">Q", payload, 0)[0]
-            offset = now - dev_ms / 1000.0
-            if self.dev_offset is None or offset < self.dev_offset:
-                self.dev_offset = offset
+            # 滑动窗口取最小（15 个样本≈30s）：单次高延迟样本不抬高偏差，
+            # 又能跟随设备/PC 时钟的晶振频差。
+            self._offset_samples.append(now - dev_ms / 1000.0)
+            self.dev_offset = min(self._offset_samples)
 
     def _heartbeat_loop(self, session):
         while not session.stop.is_set() and not self.stop.is_set():
