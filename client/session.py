@@ -83,6 +83,10 @@ class SessionHooks(object):
     def on_audio_frame(self, flags, pts_ms, data):
         pass
 
+    def on_display_info(self, width, height, rotation):
+        """显示逻辑尺寸与旋转角（0x06）。"""
+        pass
+
 
 class SessionRunner(object):
     def __init__(self, stop_event, hooks, hdc=None, serial=None,
@@ -288,6 +292,13 @@ class SessionRunner(object):
                 pkt.payload
             )
             self.hooks.on_audio_frame(flags, pts_ms, data)
+            return
+        if pkt.type == protocol.PKT_DISPLAY_INFO:
+            width, height, rotation = protocol.Protocol.parse_display_info(
+                pkt.payload
+            )
+            log.info("收到显示信息: %dx%d rot=%d", width, height, rotation)
+            self.hooks.on_display_info(width, height, rotation)
             return
         log.warning("未知包类型 0x%02x（payload %d B），已忽略",
                     pkt.type, len(pkt.payload))

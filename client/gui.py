@@ -351,9 +351,18 @@ class VideoWidget(QWidget):
         rect = self._content_rect()
         return (max(1, rect.width()), max(1, rect.height()))
 
+    def set_source_size(self, width, height):
+        """源视频尺寸（0x02 配置/旋转重发）：决定 letterbox 与解码缩放目标。"""
+        if width <= 0 or height <= 0:
+            return
+        self._src_size = (int(width), int(height))
+        self.update()
+
     def set_frame(self, bgr):
         height, width = bgr.shape[0], bgr.shape[1]
-        self._src_size = (width, height)
+        if self._src_size == (0, 0):
+            # 未收到 0x02（如 --fake-video）时以首帧尺寸为准
+            self._src_size = (width, height)
         rect = self._content_rect()
         tw, th = max(1, rect.width()), max(1, rect.height())
         if (tw, th) != (width, height):
@@ -564,6 +573,9 @@ class _Hooks(SessionHooks):
 
     def on_audio_frame(self, flags, pts_ms, data):
         self.win.on_audio_frame(flags, pts_ms, data)
+
+    def on_display_info(self, width, height, rotation):
+        self.win.on_display_info(width, height, rotation)
 
 
 class TitleBar(QWidget):
@@ -813,6 +825,12 @@ class MainWindow(QMainWindow):
         self._frame_h = 0
         self._warned_no_config = False
         self._video_auto_size_pending = False
+        self._pending_source_size = None
+        # 0x02 去重：同编码参数（SPS/PPS 未变）不重建解码器上下文
+        self._last_sps = b""
+        self._last_pps = b""
+        # 0x06 显示信息（逻辑宽高 + 旋转角）：None = 旧设备，不裁剪不旋转
+        self._display_info = None
         self._video_was_visible = False
         self._connect_fail_count = 0
         self._last_autostart = 0.0
@@ -1375,18 +1393,24 @@ class MainWindow(QMainWindow):
         self._on_video_wheel(nx, ny, tx, ty)
 
     def _on_video_wheel(self, nx, ny, tx, ty):
-        """投屏窗滚轮 → 设备滚动：HAP 走 uitest swipe；二进制合成为触摸滑动。"""
+        """投屏窗滚轮 → 设备滚动：HAP 走 uitest swipe；二进制合成为触摸滑动。
+
+        竖向滚轮附带少量同向横移（见 input_hdc.wheel_page_bias），让只按 X
+        位移判方向的左右翻页阅读 App 正确区分上一页/下一页。
+        """
         if not self._session_connected or self._closing:
             return
         if self.hdc_input is None and not self._is_binary_backend():
             self._ensure_input_backend()
         if self._hap_mode and self.hdc_input is not None:
+            # 横移在 HdcInput._flush_scroll 按每笔 swipe 统一加一次
             self.hdc_input.send_scroll(nx, ny, tx, ty)
             return
         if tx == 0.0 and ty == 0.0:
             return
-        from input_hdc import scroll_segment
+        from input_hdc import scroll_segment, wheel_page_bias
 
+        tx, ty = wheel_page_bias(tx, ty)
         x1, x2 = scroll_segment(nx, tx)
         y1, y2 = scroll_segment(ny, ty)
         for cmd, x, y in (
@@ -1702,6 +1726,15 @@ class MainWindow(QMainWindow):
 
     def _on_disconnected(self, info):
         self._session_connected = False
+        # 新会话重建解码器上下文并重新等待 0x06 显示信息
+        self._last_sps = b""
+        self._last_pps = b""
+        self._display_info = None
+        if self.decoder is not None:
+            try:
+                self.decoder.set_display_info(0, 0, 0)
+            except Exception:  # noqa: BLE001 - 清显示信息失败不影响重连
+                pass
         self._adapt_clear()
         self._update_wheel_hook_state()
         retrying = self._want_session
@@ -2263,15 +2296,36 @@ class MainWindow(QMainWindow):
             except DecodeError as exc:
                 log.error("解码器不可用: %s", exc)
                 return
-        try:
-            self.decoder.configure(width, height, sps, pps)
-        except DecodeError as exc:
-            log.error("解码器配置失败: %s", exc)
-            return
+        sps = bytes(sps)
+        pps = bytes(pps)
+        if sps != self._last_sps or pps != self._last_pps:
+            try:
+                self.decoder.configure(width, height, sps, pps)
+            except DecodeError as exc:
+                log.error("解码器配置失败: %s", exc)
+                return
+            self._last_sps, self._last_pps = sps, pps
         with self._stats_lock:
             self._frame_w, self._frame_h = width, height
         if self.hdc_input is not None:
+            disp = self._display_info
+            if disp is not None:
+                self.hdc_input.set_screen(disp[0], disp[1])
+            else:
+                self.hdc_input.set_screen(width, height)
+        # 交给 GUI 线程同步源尺寸/窗口朝向；0x06 到达时以显示逻辑尺寸为准
+        self._pending_source_size = (width, height)
+
+    def on_display_info(self, width, height, rotation):
+        """0x06 显示信息（接收线程）：显示逻辑尺寸 + 旋转角。"""
+        if width <= 0 or height <= 0:
+            return
+        self._display_info = (width, height, rotation)
+        if self.decoder is not None:
+            self.decoder.set_display_info(width, height, rotation)
+        if self.hdc_input is not None:
             self.hdc_input.set_screen(width, height)
+        self._pending_source_size = (width, height)
 
     def on_video_frame(self, flags, pts_ms, data):
         if self.decoder is None:
@@ -2322,6 +2376,10 @@ class MainWindow(QMainWindow):
             if key != self._wheel_hook_key:
                 self._wheel_hook_key = key
                 self._update_wheel_hook_state()
+        pending = self._pending_source_size
+        if pending is not None:
+            self._pending_source_size = None
+            self._sync_source_size(pending[0], pending[1])
         if self._video_auto_size_pending:
             with self._stats_lock:
                 fw, fh = self._frame_w, self._frame_h
@@ -2373,6 +2431,49 @@ class MainWindow(QMainWindow):
         self.video_window.resize(w, h)
         self.video_window.move(
             avail.right() - w - 16, avail.bottom() - h - 16)
+
+    def _sync_source_size(self, fw, fh):
+        """0x02 配置到达：同步源尺寸；画面与窗口方向不一致时旋转窗口。"""
+        if self.video_window is None or fw <= 0 or fh <= 0:
+            return
+        vw = self.video_window
+        vw.video.set_source_size(fw, fh)
+        if vw.isFullScreen() or vw.isMaximized():
+            return
+        g = vw.geometry()
+        if (g.width() >= g.height()) == (fw >= fh):
+            return
+        # 保持长边不变、按新画面比例换算短边，再夹到屏幕可用范围内
+        long_edge = max(g.width(), g.height())
+        if fw >= fh:
+            nw = long_edge
+            nh = int(round(long_edge * fh / float(fw)))
+        else:
+            nh = long_edge
+            nw = int(round(long_edge * fw / float(fh)))
+        screen = self.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else None
+        if avail is not None:
+            max_w = max(200, avail.width() - 32)
+            max_h = max(150, int(avail.height() * 0.85))
+            if nw > max_w:
+                nh = max(150, int(round(nh * max_w / float(nw))))
+                nw = max_w
+            if nh > max_h:
+                nw = max(200, int(round(nw * max_h / float(nh))))
+                nh = max_h
+        nw = max(200, nw)
+        nh = max(150, nh)
+        x = g.center().x() - nw // 2
+        y = g.center().y() - nh // 2
+        if avail is not None:
+            x = min(max(x, avail.left() + 8),
+                    max(avail.left() + 8, avail.right() - nw - 8))
+            y = min(max(y, avail.top() + 8),
+                    max(avail.top() + 8, avail.bottom() - nh - 8))
+        vw.setGeometry(x, y, nw, nh)
+        log.info("投屏窗口随画面旋转: %dx%d -> %dx%d", g.width(), g.height(),
+                 nw, nh)
 
     def _update_stats(self):
         now = time.monotonic()

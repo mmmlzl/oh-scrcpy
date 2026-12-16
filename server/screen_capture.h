@@ -80,6 +80,11 @@ int screen_capture_set_bitrate(int bitrate_bps);
 void screen_capture_stop(void);
 int screen_capture_is_running(void);
 
+/* 查询默认显示当前朝向的宽高与旋转角（rotation 原值 0..3；
+ * 90/270 或宽高已对调视为横屏，返回 width >= height 的横屏尺寸；其余
+ * 为竖屏）。返回 0 成功，负值失败。 */
+int screen_capture_query_display_size(int *width, int *height, int *rotation);
+
 /* Actual audio source after fallback (OHSCRCPY_AUDIO_SOURCE_*); valid
  * after a successful screen_capture_start(). */
 int screen_capture_active_audio_source(void);

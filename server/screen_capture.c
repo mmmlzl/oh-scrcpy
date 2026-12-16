@@ -52,6 +52,7 @@
 #include <multimedia/player_framework/native_avscreen_capture_base.h>
 #include <multimedia/player_framework/native_avscreen_capture_errors.h>
 #include <native_window/external_window.h>
+#include <window_manager/oh_display_manager.h>
 
 #ifndef OHSCRCPY_MAX_ENCODED_FRAME
 #define OHSCRCPY_MAX_ENCODED_FRAME (8u * 1024u * 1024u)
@@ -385,7 +386,8 @@ static void extract_csd(const uint8_t *data, size_t len, CsdStore *csd,
 
     if (sps != NULL && pps != NULL) {
         csd_set(csd, sps, sps_len, pps, pps_len, width, height);
-        LOGI("SPS/PPS 解析成功: SPS %u B, PPS %u B", sps_len, pps_len);
+        LOGI("SPS/PPS 解析成功: SPS %u B, PPS %u B (%dx%d)", sps_len, pps_len,
+             width, height);
     } else {
         LOGW("CSD buffer 中未同时找到 SPS/PPS（sps=%s pps=%s），视频配置包可能缺失",
              sps ? "OK" : "缺失", pps ? "OK" : "缺失");
@@ -407,6 +409,36 @@ static volatile int g_audio_source = OHSCRCPY_AUDIO_SOURCE_OFF;
 static volatile int g_running = 0;
 static int g_width = 0;
 static int g_height = 0;
+
+/* Callbacks run on encoder/capture threads and may still be in flight when
+ * teardown() runs.  They must pass this gate before touching the queues/CSD;
+ * teardown drains in-flight callbacks before detaching the pointers so the
+ * session cannot free them under a callback. */
+static pthread_mutex_t g_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cb_idle = PTHREAD_COND_INITIALIZER;
+static int g_cb_inflight = 0;
+static int g_tearing_down = 0;
+
+static int cb_enter(void)
+{
+    int ok;
+
+    pthread_mutex_lock(&g_cb_lock);
+    ok = g_running && !g_tearing_down;
+    if (ok)
+        g_cb_inflight++;
+    pthread_mutex_unlock(&g_cb_lock);
+    return ok;
+}
+
+static void cb_exit(void)
+{
+    pthread_mutex_lock(&g_cb_lock);
+    g_cb_inflight--;
+    if (g_cb_inflight == 0)
+        pthread_cond_broadcast(&g_cb_idle);
+    pthread_mutex_unlock(&g_cb_lock);
+}
 
 /* 绝对 CLOCK_MONOTONIC 毫秒：心跳携带同域时间戳，客户端才能校准
  * 端到端延迟；若用会话相对时间，重连后两端口径不一致。 */
@@ -460,8 +492,10 @@ static void on_stream_changed(OH_AVCodec *codec, OH_AVFormat *format,
     }
     LOGI("编码器输出流参数变化: %dx%d", width, height);
     if (width > 0 && height > 0) {
+        pthread_mutex_lock(&g_cb_lock);
         g_width = width;
         g_height = height;
+        pthread_mutex_unlock(&g_cb_lock);
     }
 }
 
@@ -518,20 +552,28 @@ static void on_new_output(OH_AVCodec *codec, uint32_t index,
         return;
     }
 
-    if (!g_running || g_queue == NULL) {
+    if (!cb_enter()) {
         OH_VideoEncoder_FreeOutputBuffer(codec, index);
         return;
     }
 
     addr = OH_AVBuffer_GetAddr(buffer);
-    if (addr == NULL || attr.size <= 0) {
+    if (addr == NULL || attr.size <= 0 || g_queue == NULL) {
         OH_VideoEncoder_FreeOutputBuffer(codec, index);
+        cb_exit();
         return;
     }
 
     if ((attr.flags & AVCODEC_BUFFER_FLAGS_CODEC_DATA) != 0) {
-        extract_csd(addr + attr.offset, (size_t)attr.size, g_csd, g_width,
-                    g_height);
+        int width;
+        int height;
+
+        pthread_mutex_lock(&g_cb_lock);
+        width = g_width;
+        height = g_height;
+        pthread_mutex_unlock(&g_cb_lock);
+        extract_csd(addr + attr.offset, (size_t)attr.size, g_csd, width,
+                    height);
     } else {
         /* 实证（ALN-AL00/API26）：attr.pts 为 CLOCK_MONOTONIC 纳秒
          * （首帧 3.95e13 = 开机 10.9h），换算毫秒须 /1e6；
@@ -546,6 +588,7 @@ static void on_new_output(OH_AVCodec *codec, uint32_t index,
                 keyframe, 0);
     }
     OH_VideoEncoder_FreeOutputBuffer(codec, index);
+    cb_exit();
 }
 
 /* ---- screen capture callbacks --------------------------------------- */
@@ -607,17 +650,27 @@ static void on_capture_buffer_available(OH_AVScreenCapture *capture,
         /* Surface 模式下视频不经 data 回调；忽略。 */
         return;
     }
-    if (!g_running || g_audio_queue == NULL || buffer == NULL)
+    if (!cb_enter())
         return;
-    if (wanted != (int)g_audio_source)
+    if (g_audio_queue == NULL || buffer == NULL) {
+        cb_exit();
         return;
+    }
+    if (wanted != (int)g_audio_source) {
+        cb_exit();
+        return;
+    }
 
     memset(&attr, 0, sizeof(attr));
-    if (OH_AVBuffer_GetBufferAttr(buffer, &attr) != 0)
+    if (OH_AVBuffer_GetBufferAttr(buffer, &attr) != 0) {
+        cb_exit();
         return;
+    }
     addr = OH_AVBuffer_GetAddr(buffer);
-    if (addr == NULL || attr.size <= 0)
+    if (addr == NULL || attr.size <= 0) {
+        cb_exit();
         return;
+    }
     if (attr.pts > 0)
         pts_ms = (uint64_t)(attr.pts / 1000000);
     else if (timestamp > 0)
@@ -626,6 +679,7 @@ static void on_capture_buffer_available(OH_AVScreenCapture *capture,
         pts_ms = monotonic_ms();
     aq_push(g_audio_queue, addr + attr.offset, (uint32_t)attr.size, pts_ms,
             flags);
+    cb_exit();
 }
 
 /* ---- encoder setup ---------------------------------------------------- */
@@ -717,6 +771,20 @@ static int try_encoder_config(OHNativeWindow **window_out, int width,
 
 static void teardown(void)
 {
+    /* Close the gate, drain in-flight callbacks, then detach the queues so
+     * the session may free them.  SDK Stop/Destroy run unlocked: they may
+     * wait for codec threads currently blocked on the gate. */
+    pthread_mutex_lock(&g_cb_lock);
+    g_running = 0;
+    g_tearing_down = 1;
+    while (g_cb_inflight > 0)
+        pthread_cond_wait(&g_cb_idle, &g_cb_lock);
+    g_queue = NULL;
+    g_csd = NULL;
+    g_audio_queue = NULL;
+    g_audio_source = OHSCRCPY_AUDIO_SOURCE_OFF;
+    pthread_mutex_unlock(&g_cb_lock);
+
     if (g_capture != NULL) {
         OH_AVScreenCapture_StopScreenCapture(g_capture);
         OH_AVScreenCapture_Release(g_capture);
@@ -727,9 +795,10 @@ static void teardown(void)
         OH_VideoEncoder_Destroy(g_codec);
         g_codec = NULL;
     }
-    g_audio_queue = NULL;
-    g_audio_source = OHSCRCPY_AUDIO_SOURCE_OFF;
-    g_running = 0;
+
+    pthread_mutex_lock(&g_cb_lock);
+    g_tearing_down = 0;
+    pthread_mutex_unlock(&g_cb_lock);
 }
 
 /* 用给定音频源创建并启动一个采集实例。失败返回 NULL 并写 *err_out；
@@ -777,6 +846,8 @@ static OH_AVScreenCapture *create_capture_for_source(
         config.audioInfo.micCapInfo.audioChannels = OHSCRCPY_AUDIO_CHANNELS;
         config.audioInfo.micCapInfo.audioSource = OH_MIC;
     }
+
+    cap_rc = AV_SCREEN_CAPTURE_ERR_OK;
 
     cap_rc = OH_AVScreenCapture_Init(capture, config);
     if (cap_rc != AV_SCREEN_CAPTURE_ERR_OK) {
@@ -831,18 +902,24 @@ int screen_capture_start(int width, int height, int fps, int bitrate,
     OH_AVScreenCapture *capture = NULL;
     long err = 0;
 
-    if (g_running)
+    pthread_mutex_lock(&g_cb_lock);
+    if (g_running) {
+        pthread_mutex_unlock(&g_cb_lock);
         return 0;
+    }
+    pthread_mutex_unlock(&g_cb_lock);
     if (queue == NULL || csd == NULL || width <= 0 || height <= 0 || fps <= 0)
         return -EINVAL;
     if (audio_queue == NULL)
         audio_source = OHSCRCPY_AUDIO_SOURCE_OFF;
 
+    pthread_mutex_lock(&g_cb_lock);
     g_queue = queue;
     g_csd = csd;
     g_audio_queue = audio_queue;
     g_width = width;
     g_height = height;
+    pthread_mutex_unlock(&g_cb_lock);
 
     for (i = 0; i < 2; i++) {
         rc = try_encoder_config(&window, width, height, fps, bitrate,
@@ -871,14 +948,18 @@ int screen_capture_start(int width, int height, int fps, int bitrate,
     }
     candidates[n++] = OHSCRCPY_AUDIO_SOURCE_OFF;
 
+    pthread_mutex_lock(&g_cb_lock);
     g_running = 1;
+    pthread_mutex_unlock(&g_cb_lock);
     for (i = 0; i < n && capture == NULL; i++) {
         int src = candidates[i];
         capture = create_capture_for_source(window, width, height, fps,
                                             bitrate, src, &err);
         if (capture != NULL) {
             g_capture = capture;
+            pthread_mutex_lock(&g_cb_lock);
             g_audio_source = src;
+            pthread_mutex_unlock(&g_cb_lock);
             if (src != source_requested) {
                 LOGW("音频已回退: 请求 %s -> 实际 %s",
                      audio_source_name(source_requested),
@@ -932,10 +1013,6 @@ int screen_capture_set_bitrate(int bitrate_bps)
 
 void screen_capture_stop(void)
 {
-    if (g_capture == NULL && g_codec == NULL) {
-        g_running = 0;
-        return;
-    }
     teardown();
 }
 
@@ -947,4 +1024,41 @@ int screen_capture_is_running(void)
 int screen_capture_active_audio_source(void)
 {
     return g_audio_source;
+}
+
+int screen_capture_query_display_size(int *width, int *height, int *rotation)
+{
+    int32_t dw = 0;
+    int32_t dh = 0;
+    NativeDisplayManager_Rotation rot = DISPLAY_MANAGER_ROTATION_0;
+    int lo;
+    int hi;
+    int landscape = 0;
+
+    if (width == NULL || height == NULL)
+        return -EINVAL;
+    if (OH_NativeDisplayManager_GetDefaultDisplayWidth(&dw) !=
+            DISPLAY_MANAGER_OK ||
+        OH_NativeDisplayManager_GetDefaultDisplayHeight(&dh) !=
+            DISPLAY_MANAGER_OK)
+        return -EIO;
+    if (dw <= 0 || dh <= 0)
+        return -EINVAL;
+    /* 宽高字段是否已按旋转对调因系统版本而异，用 rotation 归一化：
+     * 90/270 为横屏、0/180 为竖屏；个别版本锁定横屏时旋转角不变，
+     * 此时宽高已对调（dw > dh），一并视为横屏。 */
+    if (OH_NativeDisplayManager_GetDefaultDisplayRotation(&rot) ==
+        DISPLAY_MANAGER_OK) {
+        landscape = (rot == DISPLAY_MANAGER_ROTATION_90 ||
+                     rot == DISPLAY_MANAGER_ROTATION_270);
+    }
+    if (dw > dh)
+        landscape = 1;
+    lo = dw < dh ? dw : dh;
+    hi = dw > dh ? dw : dh;
+    *width = landscape ? hi : lo;
+    *height = landscape ? lo : hi;
+    if (rotation != NULL)
+        *rotation = (int)rot;
+    return 0;
 }

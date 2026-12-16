@@ -23,6 +23,7 @@ import threading
 import time
 
 import numpy as np
+import cv2
 
 log = logging.getLogger("ohscrcpy.decoder")
 
@@ -105,6 +106,47 @@ def find_ffmpeg(explicit=None):
     )
 
 
+def _compute_view(fw, fh, disp):
+    """按显示信息 (disp_w, disp_h, rot) 从编码帧中取出可见内容区域。
+
+    正方形画布模式下编码帧恒为 max(w,h)²：竖屏内容正立于中间竖带；
+    横屏内容旋转后置于中间竖带。rot 取 NativeDisplayManager_Rotation
+    枚举值 0..3（0/1/2/3 = 0/90/180/270°）。
+    返回 (x, y, w, h, k)：裁剪矩形与转正所需的旋转（k 同 np.rot90：
+    1=逆时针 90°，2=180°，3=顺时针 90°）；帧已是显示尺寸且 rot=0 时
+    返回 None。disp 为空/非法时也返回 None（旧行为：不裁剪不旋转）。
+    """
+    if not disp:
+        return None
+    dw, dh, rot = disp
+    if dw <= 0 or dh <= 0:
+        return None
+    rot &= 3
+    if rot in (0, 2):
+        if rot == 0 and (fw, fh) == (dw, dh):
+            return None
+        x = max(0, (fw - dw) // 2)
+        y = max(0, (fh - dh) // 2)
+        return (x, y, min(dw, fw), min(dh, fh), rot)
+    # rot=1/3（90°/270°）：实测 rot=3 横屏时内容在竖带内顺时针转了 90°
+    # （即旋转方向与 display rotation 相反），顺时针转回 rot*90° 恢复正立。
+    x = max(0, (fw - dh) // 2)
+    y = max(0, (fh - dw) // 2)
+    w = min(dh, fw)
+    h = min(dw, fh)
+    return (x, y, w, h, (4 - rot) & 3)
+
+
+def _rot_bgr(bgr, k):
+    if k == 1:
+        return cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    if k == 2:
+        return cv2.rotate(bgr, cv2.ROTATE_180)
+    if k == 3:
+        return cv2.rotate(bgr, cv2.ROTATE_90_CLOCKWISE)
+    return bgr
+
+
 class H264Decoder(object):
     """ffmpeg subprocess backend."""
 
@@ -125,8 +167,16 @@ class H264Decoder(object):
         self.latest_pts = None
         self.frames_decoded = 0
         self._stderr_tail = collections.deque(maxlen=max_stderr_lines)
+        self._display = None
 
     # -- public API ---------------------------------------------------
+
+    def set_display_info(self, width, height, rotation):
+        """0x06 显示信息：显示逻辑宽高 + 旋转角（0/None 清空）。"""
+        if width and height and int(width) > 0 and int(height) > 0:
+            self._display = (int(width), int(height), int(rotation) & 3)
+        else:
+            self._display = None
 
     def set_target_size(self, width, height):
         """ffmpeg 后端不做解码端缩放（无 GUI 时保持全分辨率）。"""
@@ -289,6 +339,11 @@ class H264Decoder(object):
                 del buf[:frame_size]
                 frame = np.frombuffer(raw, dtype=np.uint8).reshape(
                     (height, width, 3))
+                view = _compute_view(width, height, self._display)
+                if view is not None:
+                    x, y, w, h, k = view
+                    frame = _rot_bgr(
+                        np.ascontiguousarray(frame[y:y + h, x:x + w]), k)
                 with self._frame_lock:
                     self._latest = frame
                     self.frames_decoded += 1
@@ -337,6 +392,14 @@ class PyAvDecoder(object):
         self._w = 0
         self._h = 0
         self._err_reported = False
+        self._display = None
+
+    def set_display_info(self, width, height, rotation):
+        """0x06 显示信息：显示逻辑宽高 + 旋转角（0/None 清空）。"""
+        if width and height and int(width) > 0 and int(height) > 0:
+            self._display = (int(width), int(height), int(rotation) & 3)
+        else:
+            self._display = None
 
     def set_target_size(self, width, height):
         """GUI 显示尺寸；None/0 表示保持全分辨率。"""
@@ -350,13 +413,19 @@ class PyAvDecoder(object):
         """全分辨率快照：对最近一帧 AVFrame 现场转 bgr24（F12 截图用）。"""
         with self._frame_lock:
             ref = self._last_frame_ref
+            disp = self._display
         if ref is None:
             return None
         try:
-            return ref.to_ndarray(format="bgr24")
+            bgr = ref.to_ndarray(format="bgr24")
         except Exception as exc:  # noqa: BLE001 - snapshot must not crash GUI
             log.warning("截图快照失败: %s", exc)
             return None
+        view = _compute_view(ref.width, ref.height, disp)
+        if view is not None:
+            x, y, w, h, k = view
+            bgr = _rot_bgr(np.ascontiguousarray(bgr[y:y + h, x:x + w]), k)
+        return bgr
 
     def configure(self, width, height, sps, pps):
         with self._lock:
@@ -398,24 +467,10 @@ class PyAvDecoder(object):
                 try:
                     with self._target_lock:
                         target = self._target_size
+                        disp = self._display
                     # 保持最近一帧 AVFrame 引用：引用计数独立于 CodecContext，
                     # close() 后仍有效，F12 截图时再转全分辨率。
-                    if target is not None:
-                        if (frame.width, frame.height) != target:
-                            # 实测 1260x2720→340x734：LANCZOS 38ms/帧（26fps）
-                            # 低于设备 44~60fps 产出会积压出秒级延迟；AREA 7ms/帧
-                            # （140fps）且清晰度接近 LANCZOS。上采样时用 BILINEAR。
-                            down = (target[0] < frame.width
-                                    or target[1] < frame.height)
-                            image = frame.reformat(
-                                width=target[0], height=target[1],
-                                format="bgr24",
-                                interpolation="AREA" if down else "BILINEAR",
-                            ).to_ndarray()
-                        else:
-                            image = frame.to_ndarray(format="bgr24")
-                    else:
-                        image = frame.to_ndarray(format="bgr24")
+                    image = self._to_bgr(frame, target, disp)
                 except Exception as exc:  # noqa: BLE001 - keep decoding
                     if not self._err_reported:
                         log.error("PyAV 帧转换失败（后续同类错误不再打印）: %s", exc)
@@ -427,6 +482,65 @@ class PyAvDecoder(object):
                     self.latest_pts = int(pts_ms)
                     self.frames_decoded += 1
                     self.latest_mono = time.monotonic()
+
+    def _to_bgr(self, frame, target, disp):
+        view = _compute_view(frame.width, frame.height, disp)
+        if view is None:
+            if target is not None and (frame.width, frame.height) != target:
+                down = (target[0] < frame.width or target[1] < frame.height)
+                return frame.reformat(
+                    width=target[0], height=target[1], format="bgr24",
+                    interpolation="AREA" if down else "BILINEAR",
+                ).to_ndarray()
+            return frame.to_ndarray(format="bgr24")
+        x, y, w, h, k = view
+        if frame.format.name == "yuv420p":
+            cropped = self._yuv_crop_rotate(frame, x, y, w, h, k)
+            if target is not None and (cropped.width, cropped.height) != target:
+                # 实测 1260x2720→340x734：LANCZOS 38ms/帧（26fps）低于设备
+                # 产出会积压出秒级延迟；AREA 7ms/帧且清晰度接近 LANCZOS。
+                down = (target[0] < cropped.width
+                        or target[1] < cropped.height)
+                return cropped.reformat(
+                    width=target[0], height=target[1], format="bgr24",
+                    interpolation="AREA" if down else "BILINEAR",
+                ).to_ndarray()
+            return cropped.to_ndarray(format="bgr24")
+        # 非 yuv420p 回退：整帧转 bgr 后裁剪旋转缩放
+        bgr = frame.to_ndarray(format="bgr24")
+        bgr = _rot_bgr(np.ascontiguousarray(bgr[y:y + h, x:x + w]), k)
+        if target is not None and (bgr.shape[1], bgr.shape[0]) != target:
+            down = (target[0] < bgr.shape[1] or target[1] < bgr.shape[0])
+            bgr = cv2.resize(
+                bgr, (target[0], target[1]),
+                interpolation=cv2.INTER_AREA if down else cv2.INTER_LINEAR)
+        return bgr
+
+    def _yuv_crop_rotate(self, frame, x, y, w, h, k):
+        """在 yuv420p 平面层裁出内容区域并转正（对齐到偶数像素）。"""
+        x &= ~1
+        y &= ~1
+        w &= ~1
+        h &= ~1
+
+        def plane_view(plane):
+            return np.frombuffer(
+                memoryview(plane), dtype=np.uint8
+            ).reshape(plane.height, plane.line_size)[:, :plane.width]
+
+        def cut(plane, sx, sy, sw, sh):
+            sub = np.ascontiguousarray(plane_view(plane)[sy:sy + sh, sx:sx + sw])
+            return _rot_bgr(sub, k)
+
+        y2 = cut(frame.planes[0], x, y, w, h)
+        u2 = cut(frame.planes[1], x // 2, y // 2, w // 2, h // 2)
+        v2 = cut(frame.planes[2], x // 2, y // 2, w // 2, h // 2)
+        oh, ow = y2.shape
+        arr = np.empty((oh * 3 // 2, ow), dtype=np.uint8)
+        arr[:oh] = y2
+        arr[oh:oh + oh // 4] = u2.reshape(-1, ow)
+        arr[oh + oh // 4:] = v2.reshape(-1, ow)
+        return self._av.VideoFrame.from_ndarray(arr, format="yuv420p")
 
     def get_frame(self):
         with self._frame_lock:

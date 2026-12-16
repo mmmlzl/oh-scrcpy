@@ -34,6 +34,9 @@ typedef struct {
     int ignore_control;
     /* 无障碍扩展回环桥端口（127.0.0.1）；0 = 关闭。HAP 默认 1235。 */
     int aea_port;
+    /* 1 = 跟随默认显示方向：会话开始及运行中按显示宽高采集，屏幕旋转
+     * 时按新宽高重启采集并重发 0x02 视频配置（HAP 模式启用）。 */
+    int follow_display;
 } ohscrcpy_options_t;
 
 typedef struct {

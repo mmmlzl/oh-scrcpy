@@ -23,6 +23,11 @@ extern "C" {
 #define PROTO_PKT_VIDEO_FRAME 0x03u
 #define PROTO_PKT_AUDIO_CONFIG 0x04u
 #define PROTO_PKT_AUDIO_FRAME 0x05u
+/* Device -> client: 显示逻辑尺寸与旋转角（NativeDisplayManager_Rotation
+ * 0..3）。0x02 之后随会话开始发送，屏幕旋转时重发；编码流尺寸不随之
+ * 改变（正方形画布），客户端据此裁剪/转正画面与旋转窗口。
+ * Payload 12 B: u32 width, u32 height, u32 rotation. */
+#define PROTO_PKT_DISPLAY_INFO 0x06u
 #define PROTO_PKT_CONTROL 0x10u
 /* Client -> device: runtime video parameter. Payload: u32 bitrate_bps
  * (device clamps 500000..200000000). */
@@ -99,6 +104,9 @@ int proto_send_audio_config(int fd, uint32_t sample_rate, uint32_t channels,
                             uint32_t format);
 int proto_send_audio_frame(int fd, uint32_t flags, uint64_t pts_ms,
                            const uint8_t *data, uint32_t len);
+/* 0x06: u32 width, u32 height, u32 rotation. */
+int proto_send_display_info(int fd, uint32_t width, uint32_t height,
+                            uint32_t rotation);
 /* 0x20: u8 ver(1), u8 caps, u8 reason, u8 rsv, u32 width, u32 height. */
 int proto_send_control_caps(int fd, uint32_t caps, uint32_t reason,
                             uint32_t width, uint32_t height);
@@ -118,6 +126,9 @@ int proto_build_audio_config(uint32_t sample_rate, uint32_t channels,
 int proto_build_audio_frame(uint32_t flags, uint64_t pts_ms,
                             const uint8_t *data, uint32_t len,
                             uint8_t **out_buf, uint32_t *out_len);
+int proto_build_display_info(uint32_t width, uint32_t height,
+                             uint32_t rotation, uint8_t **out_buf,
+                             uint32_t *out_len);
 
 /* Stateless incremental parser. On PROTO_UNPACK_OK the caller consumes
  * *consumed_out bytes from its accumulation buffer; payload_out points

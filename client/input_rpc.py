@@ -27,6 +27,8 @@ AGENT_FILENAME = "hmdriver2_uitest_agent_v1.1.0.so"
 AGENT_MD5 = "24c91422ff166c44201295a7b42b97b2"
 AGENT_REMOTE = "/data/local/tmp/agent.so"
 BACKUP_REMOTE = "/data/local/tmp/agent.so.ohsc_bak"
+TMP_REMOTE = "/data/local/tmp/agent.so.ohsc_tmp"
+BACKUP_TMP_REMOTE = "/data/local/tmp/agent.so.ohsc_bak_tmp"
 DAEMON_PORT_HEX = ":1F4C"
 DAEMON_PORT = 8012
 
@@ -418,9 +420,10 @@ class RpcService(object):
 
     # -- device preparation ---------------------------------------------
 
-    def _sh(self, cmd, timeout=10.0):
+    def _sh(self, cmd, timeout=10.0, cancel=None):
         return check_device.run(["shell", cmd], hdc=self._hdc,
-                                serial=self._serial, timeout=timeout)
+                                serial=self._serial, timeout=timeout,
+                                cancel=cancel)
 
     def _remote_md5(self, path):
         _rc, out = self._sh(
@@ -450,6 +453,8 @@ class RpcService(object):
     def _wait_port(self, timeout=6.0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if self._stop.is_set():
+                return False
             if self._port_listening():
                 return True
             time.sleep(0.25)
@@ -469,6 +474,19 @@ class RpcService(object):
         log.info("停止现有 uitest daemon（pid %s）：%s", ", ".join(pids), why)
         self._stop_pids(pids)
 
+    def _place_remote(self, tmp, dest, expected_md5):
+        """Move a verified temp file over dest; never leaves a half-written
+        dest.  Prefer an atomic rename, fall back to rm+mv in one device
+        shell when overwriting an existing executable is refused."""
+        _rc, out = self._sh(
+            "mv -f {0} {1} 2>/dev/null; md5sum {1} 2>/dev/null".format(
+                tmp, dest))
+        if _parse_md5(out) == expected_md5:
+            return True
+        _rc, out = self._sh(
+            "rm -f {0}; mv -f {1} {0}; md5sum {0}".format(dest, tmp))
+        return _parse_md5(out) == expected_md5
+
     def _preserve_original_agent(self, remote_md5):
         backup_md5 = self._remote_md5(BACKUP_REMOTE)
         if backup_md5 == remote_md5:
@@ -479,40 +497,68 @@ class RpcService(object):
             return
         _rc, out = self._sh(
             "rm -f {0}; cp {1} {0} && chmod 644 {0} && md5sum {0}".format(
-                BACKUP_REMOTE, AGENT_REMOTE))
+                BACKUP_TMP_REMOTE, AGENT_REMOTE))
         if _parse_md5(out) != remote_md5:
+            self._sh("rm -f %s" % BACKUP_TMP_REMOTE)
             raise RpcTransportError("备份原 agent.so 失败: %s" % _short(out))
+        if not self._place_remote(BACKUP_TMP_REMOTE, BACKUP_REMOTE, remote_md5):
+            self._sh("rm -f %s" % BACKUP_TMP_REMOTE)
+            raise RpcTransportError("写入原 agent 备份失败: %s" % BACKUP_REMOTE)
         log.info("已备份原 agent.so（%s）-> %s", remote_md5, BACKUP_REMOTE)
 
-    def _restore_backup_after_failure(self, original_md5):
+    def _restore_from_backup(self, original_md5, why="agent 安装失败"):
+        """Restore the original agent through a temp file as well."""
         if not original_md5:
-            return
+            return False
         _rc, out = self._sh(
             "rm -f {0}; cp {1} {0} && chmod 644 {0} && md5sum {0}".format(
-                AGENT_REMOTE, BACKUP_REMOTE))
-        restored = _parse_md5(out) == original_md5
+                TMP_REMOTE, BACKUP_REMOTE))
+        if _parse_md5(out) != original_md5:
+            self._sh("rm -f %s" % TMP_REMOTE)
+            log.warning("%s，且读取备份失败: %s", why, _short(out))
+            return False
+        restored = self._place_remote(TMP_REMOTE, AGENT_REMOTE, original_md5)
+        self._sh("rm -f %s" % TMP_REMOTE)
         if restored:
-            log.warning("agent 安装失败，已从备份恢复原 agent.so（%s）",
-                        original_md5)
-        else:
-            log.warning("agent 安装失败，且备份恢复未成功: %s", _short(out))
+            log.warning("%s，已从备份恢复原 agent.so（%s）", why, original_md5)
+            return True
+        log.warning("%s，且备份恢复未成功", why)
+        return False
 
     def _install_agent(self, asset, original_md5):
         send_path = os.path.abspath(asset)
         if os.name == "nt":
             send_path = send_path.replace("/", "\\")
-        self._sh("rm -f %s" % AGENT_REMOTE)
+        # Stage to a temp path first: an interrupted upload leaves the
+        # deployed agent.so untouched.
+        self._sh("rm -f %s" % TMP_REMOTE)
         rc, out = check_device.run(
-            ["file", "send", send_path, AGENT_REMOTE],
-            hdc=self._hdc, serial=self._serial, timeout=60.0)
+            ["file", "send", send_path, TMP_REMOTE],
+            hdc=self._hdc, serial=self._serial, timeout=60.0,
+            cancel=self._stop)
+        if rc == -3 or self._stop.is_set():
+            self._sh("rm -f %s" % TMP_REMOTE)
+            raise RpcTransportError("RPC 后端已关闭")
         if rc != 0:
-            self._restore_backup_after_failure(original_md5)
+            self._sh("rm -f %s" % TMP_REMOTE)
             raise RpcTransportError("推送 agent.so 失败 rc=%s: %s"
                                     % (rc, _short(out)))
-        _rc, out = self._sh("chmod 755 {0}; md5sum {0}".format(AGENT_REMOTE))
+        _rc, out = self._sh("chmod 755 {0}; md5sum {0}".format(TMP_REMOTE))
         if _parse_md5(out) != AGENT_MD5:
-            self._restore_backup_after_failure(original_md5)
+            self._sh("rm -f %s" % TMP_REMOTE)
             raise RpcTransportError("远端 agent.so 校验失败: %s" % _short(out))
+        if self._stop.is_set():
+            self._sh("rm -f %s" % TMP_REMOTE)
+            raise RpcTransportError("RPC 后端已关闭")
+        # Only now that the new file is complete and verified, stop daemons
+        # and swap; these steps are short and must not be cancelled midway.
+        self._stop_all_daemons("切换 agent.so 必须先停掉加载旧 so 的 daemon")
+        if self._place_remote(TMP_REMOTE, AGENT_REMOTE, AGENT_MD5):
+            log.info("uitest agent.so 已替换（%s）", AGENT_MD5)
+            return
+        self._restore_from_backup(original_md5, why="agent 替换校验失败")
+        self._sh("rm -f %s" % TMP_REMOTE)
+        raise RpcTransportError("替换远端 agent.so 失败")
 
     def _start_daemon(self):
         if self._stop.is_set():
@@ -520,15 +566,31 @@ class RpcService(object):
         before = set(self._daemon_pids())
         _rc, out = self._sh(
             "uitest start-daemon singleness 2>&1 | head -5; echo rc=$?",
-            timeout=12.0)
-        up = self._wait_port(6.0)
-        if not up:
-            raise RpcTransportError("daemon 未监听 %d: %s"
-                                    % (DAEMON_PORT, _short(out)))
+            timeout=12.0, cancel=self._stop)
         pids = [pid for pid in self._daemon_pids() if pid not in before]
+        if self._stop.is_set():
+            if pids:
+                self._owned_pids.update(pids)
+            # 取消只杀了本地 hdc，设备端可能稍晚才把 daemon 拉起，复查一次
+            time.sleep(0.3)
+            for pid in self._daemon_pids():
+                if pid not in before and pid not in pids:
+                    pids.append(pid)
+            if pids:
+                self._owned_pids.update(pids)
+                self._stop_pids(pids)
+                log.info("停止期间拉起的 uitest daemon 已停止（pid %s）",
+                         ", ".join(pids))
+            raise RpcTransportError("RPC 后端已关闭")
         if pids:
             self._owned_pids.update(pids)
             log.info("已启动 uitest daemon（pid %s）", ", ".join(pids))
+        up = self._wait_port(6.0)
+        if self._stop.is_set():
+            raise RpcTransportError("RPC 后端已关闭")
+        if not up:
+            raise RpcTransportError("daemon 未监听 %d: %s"
+                                    % (DAEMON_PORT, _short(out)))
 
     def _provision_once(self):
         asset = find_agent_asset()
@@ -540,16 +602,21 @@ class RpcService(object):
         remote_md5 = self._remote_md5(AGENT_REMOTE)
         original_md5 = ""
         if remote_md5 != AGENT_MD5:
+            backup_md5 = self._remote_md5(BACKUP_REMOTE)
+            if (backup_md5 and backup_md5 != AGENT_MD5 and
+                    remote_md5 != backup_md5):
+                log.warning("检测到 agent.so 缺失/异常（%s），先恢复备份 %s",
+                            remote_md5 or "缺失", backup_md5)
+                self._restore_from_backup(backup_md5, why="启动自愈")
+                remote_md5 = self._remote_md5(AGENT_REMOTE)
+            if backup_md5 and backup_md5 != AGENT_MD5:
+                original_md5 = backup_md5
+            elif remote_md5:
+                original_md5 = remote_md5
             if remote_md5:
-                backup_md5 = self._remote_md5(BACKUP_REMOTE)
-                if backup_md5 and backup_md5 != AGENT_MD5:
-                    original_md5 = backup_md5
-                else:
-                    original_md5 = remote_md5
                 self._preserve_original_agent(remote_md5)
             log.info("切换 uitest agent.so（当前 %s -> %s）",
                      remote_md5 or "缺失", AGENT_MD5)
-            self._stop_all_daemons("切换 agent.so 必须先停掉加载旧 so 的 daemon")
             self._install_agent(asset, original_md5)
         if self._stop.is_set():
             raise RpcTransportError("RPC 后端已关闭")

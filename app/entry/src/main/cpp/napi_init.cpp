@@ -105,6 +105,8 @@ napi_value Start(napi_env env, napi_callback_info info)
      * (AEA) 连接后可由客户端 0x2F 显式启用设备内注入。 */
     opt.ignore_control = 1;
     opt.aea_port = 1235;
+    /* 跟随默认显示方向：旋转时按新宽高重启采集并重发 0x02。 */
+    opt.follow_display = 1;
 
     if (argc >= 1 && args[0] != nullptr) {
         napi_valuetype t = napi_undefined;

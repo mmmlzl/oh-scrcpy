@@ -52,6 +52,10 @@ typedef struct {
     CsdStore *csd;
     int width;
     int height;
+    /* 显示逻辑尺寸与旋转角（0x06 随 0x02 之后发送），旋转时主循环更新 */
+    int display_w;
+    int display_h;
+    int display_rot;
 } SenderArgs;
 
 typedef struct {
@@ -276,6 +280,14 @@ static void *sender_thread(void *arg)
                     g_stats.height = height;
                     LOGI("已发送 0x02 视频配置包: %dx%d (SPS %u B, PPS %u B)",
                          width, height, sps_len, pps_len);
+                    if (sa->display_w > 0 && sa->display_h > 0) {
+                        int dr = proto_send_display_info(
+                            s->fd, (uint32_t)sa->display_w,
+                            (uint32_t)sa->display_h,
+                            (uint32_t)sa->display_rot);
+                        if (dr != 0)
+                            LOGE("发送显示信息失败 code=%d", dr);
+                    }
                 } else {
                     LOGE("发送视频配置包失败 code=%d", sr);
                 }
@@ -464,6 +476,12 @@ static void session_run(int client_fd, const ohscrcpy_options_t *opt)
     uint64_t last_status_ms;
     int last_caps = -1;
     uint64_t last_caps_ms = 0;
+    int cap_w = opt->width;
+    int cap_h = opt->height;
+    int disp_w = opt->width;
+    int disp_h = opt->height;
+    int disp_rot = 0;
+    uint64_t last_display_ms = 0;
 
     memset(&s, 0, sizeof(s));
     s.fd = client_fd;
@@ -505,10 +523,29 @@ static void session_run(int client_fd, const ohscrcpy_options_t *opt)
     } else {
         int bitrate = g_override_bitrate > 0 ? g_override_bitrate
                                              : opt->bitrate;
-        int rc = screen_capture_start(opt->width, opt->height, opt->fps,
-                                      bitrate, q, csd, aq,
-                                      aq != NULL ? opt->audio_source
-                                                 : OHSCRCPY_AUDIO_SOURCE_OFF);
+        int rc;
+        if (opt->follow_display) {
+            int dw = 0;
+            int dh = 0;
+            int drot = 0;
+            int side;
+            if (screen_capture_query_display_size(&dw, &dh, &drot) == 0) {
+                disp_w = dw;
+                disp_h = dh;
+                disp_rot = drot;
+            }
+            /* 固定正方形画布：采集/编码尺寸恒为 max(w,h)²，屏幕旋转时
+             * 无需重建采集实例（不触发二次录屏授权），旋转只通过 0x06
+             * 更新显示逻辑尺寸/旋转角，由 PC 端裁剪并转正画面。 */
+            side = disp_w > disp_h ? disp_w : disp_h;
+            cap_w = side;
+            cap_h = side;
+            g_stats.width = disp_w;
+            g_stats.height = disp_h;
+        }
+        rc = screen_capture_start(cap_w, cap_h, opt->fps, bitrate, q, csd, aq,
+                                  aq != NULL ? opt->audio_source
+                                             : OHSCRCPY_AUDIO_SOURCE_OFF);
         if (rc != 0) {
             LOGE("屏幕采集启动失败 rc=%d：本会话仅心跳/控制可用（客户端无"
                  "画面）。可用 --fake 验证协议链路，或排查权限/签名问题"
@@ -522,8 +559,11 @@ static void session_run(int client_fd, const ohscrcpy_options_t *opt)
     sa.session = &s;
     sa.queue = q;
     sa.csd = csd;
-    sa.width = opt->width;
-    sa.height = opt->height;
+    sa.width = cap_w;
+    sa.height = cap_h;
+    sa.display_w = disp_w;
+    sa.display_h = disp_h;
+    sa.display_rot = disp_rot;
     if (pthread_create(&sender, NULL, sender_thread, &sa) == 0)
         sender_started = 1;
     else
@@ -698,6 +738,38 @@ static void session_run(int client_fd, const ohscrcpy_options_t *opt)
                  (unsigned long long)(s.audio_bytes_sent / 1024),
                  input_backend_name(), aea_link_caps());
             last_status_ms = mono_ms();
+        }
+        /* 屏幕旋转跟随：显示尺寸变化时发 0x06（新显示逻辑尺寸/旋转角），
+         * 采集/编码实例保持不动。 */
+        if (capture_started && opt->follow_display &&
+            mono_ms() - last_display_ms >= 500) {
+            int dw = 0;
+            int dh = 0;
+            int drot = 0;
+            last_display_ms = mono_ms();
+            if (screen_capture_query_display_size(&dw, &dh, &drot) == 0 &&
+                (dw != disp_w || dh != disp_h)) {
+                int src;
+                LOGI("显示方向变化: %dx%d rot=%d -> %dx%d rot=%d"
+                     "（发 0x06，编码流 %dx%d 不变）",
+                     disp_w, disp_h, disp_rot, dw, dh, drot, cap_w, cap_h);
+                disp_w = dw;
+                disp_h = dh;
+                disp_rot = drot;
+                g_stats.width = dw;
+                g_stats.height = dh;
+                pthread_mutex_lock(&s.send_mtx);
+                sa.display_w = dw;
+                sa.display_h = dh;
+                sa.display_rot = drot;
+                src = proto_send_display_info(s.fd, (uint32_t)dw,
+                                              (uint32_t)dh, (uint32_t)drot);
+                pthread_mutex_unlock(&s.send_mtx);
+                if (src != 0) {
+                    LOGE("发送显示信息失败 code=%d（连接可能已断开）", src);
+                    break;
+                }
+            }
         }
     }
 

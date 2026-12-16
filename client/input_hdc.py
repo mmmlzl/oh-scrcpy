@@ -77,6 +77,7 @@ _SCROLL_CHUNK_FRAC = 0.12   # 累计约 2 格立即发一次手势
 _SCROLL_IDLE_FLUSH = 0.04   # 停止滚动 40ms 后发
 _SCROLL_MAX_FRAC = 0.35     # 单次手势位移上限（屏幕对应方向占比）
 _SCROLL_MARGIN_FRAC = 0.01  # 起终点离屏幕边缘的最小留白
+_WHEEL_PAGE_BIAS_FRAC = 0.012  # 竖向滚轮附带横移（屏幕短边占比，约 15px@1260）
 
 
 def scroll_segment(center, travel):
@@ -101,6 +102,21 @@ def scroll_segment(center, travel):
         if end < pad:
             start, end = pad + length, pad
     return start, end
+
+
+def wheel_page_bias(tx, ty, width=0, height=0):
+    """竖向滚轮附带少量同向横移：上滚(+ty)→指尖略向右，下滚→略向左。
+
+    阅读类 App（Legado 等）左右翻页只按 X 位移判方向（右移=上一页，
+    否则下一页）；纯竖向 dx=0 会上下滚都判下一页。横移远小于触控阈值，
+    普通列表仍按竖向滚动。横屏按短边折算，保持约 15px。
+    """
+    if ty == 0.0:
+        return tx, ty
+    bias = _WHEEL_PAGE_BIAS_FRAC
+    if width > 0 and height > 0 and width > height:
+        bias *= float(height) / float(width)
+    return tx + (bias if ty > 0.0 else -bias), ty
 
 
 def _swipe_speed(distance, duration):
@@ -451,8 +467,9 @@ class HdcInput(object):
         w, h = self._w, self._h
         if w <= 1 or h <= 1:
             return
-        sx1, sx2 = scroll_segment(buf[0] / float(w - 1), buf[2])
-        sy1, sy2 = scroll_segment(buf[1] / float(h - 1), buf[3])
+        tx_travel, ty_travel = wheel_page_bias(buf[2], buf[3], w, h)
+        sx1, sx2 = scroll_segment(buf[0] / float(w - 1), tx_travel)
+        sy1, sy2 = scroll_segment(buf[1] / float(h - 1), ty_travel)
         if abs(sx2 - sx1) < 1e-4 and abs(sy2 - sy1) < 1e-4:
             return
         fx = int(round(sx1 * (w - 1)))

@@ -27,6 +27,7 @@ target_link_libraries(ohscrcpy PUBLIC
     native_media_codecbase
     native_media_core
     native_window
+    native_display_manager
     hilog_ndk.z
     pthread
     dl

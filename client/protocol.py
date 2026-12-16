@@ -17,6 +17,11 @@ Packet types:
                       (1 = S16LE PCM).
     0x05 AUDIO_FRAME  u32 flags (bit0 = microphone source), u64 pts_ms,
                       raw PCM S16LE data.
+    0x06 DISPLAY_INFO u32 width, u32 height, u32 rotation (0..3,
+                      NativeDisplayManager_Rotation). 显示逻辑尺寸与
+                      旋转角；随会话开始（0x02 之后）发送，屏幕旋转时
+                      重发。编码流尺寸不变（正方形画布），客户端据此
+                      裁剪/转正画面并旋转窗口。
     0x10 CONTROL      u8 cmd, then:
                         TOUCH_*: f32 x, f32 y   (normalized 0..1)
                         KEY_*:   u32 key code
@@ -41,6 +46,7 @@ PKT_VIDEO_CONFIG = 0x02
 PKT_VIDEO_FRAME = 0x03
 PKT_AUDIO_CONFIG = 0x04
 PKT_AUDIO_FRAME = 0x05
+PKT_DISPLAY_INFO = 0x06
 PKT_CONTROL = 0x10
 PKT_VIDEO_PARAM = 0x11
 
@@ -224,3 +230,10 @@ class Protocol(object):
         flags, pts_ms = _FRAME_HEAD.unpack_from(payload, 0)
         data = bytes(payload[_FRAME_HEAD.size:])
         return flags, pts_ms, data
+
+    @staticmethod
+    def parse_display_info(payload):
+        if len(payload) < 12:
+            raise ProtocolError("display info payload truncated")
+        width, height, rotation = struct.unpack_from(">III", payload, 0)
+        return width, height, rotation

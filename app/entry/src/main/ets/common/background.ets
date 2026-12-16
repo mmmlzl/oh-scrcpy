@@ -9,7 +9,8 @@ const TAG = 'OHScrcpy';
 
 // 按优先级尝试的长时任务模式。audioRecording 即官方口径的
 // 「后台录制与录屏」；其余为兜底探测。
-const PRIMARY_MODES: string[] = ['audioRecording', 'dataTransfer'];
+// 不混 dataTransfer：进度 API 需 26.0.1（本机 26.0.0），10 分钟未更新必被系统取消。
+const PRIMARY_MODES: string[] = ['audioRecording'];
 const FALLBACK_CHAINS: string[][] = [
   ['audioRecording'],
   ['multiDeviceConnection'],
@@ -22,7 +23,6 @@ let bgActive: boolean = false;
 let bgTaskId: number = -1;
 let bgModes: string[] = [];
 let retryTimer: number = -1;
-let updateTimer: number = -1;
 let listenersReady: boolean = false;
 
 export function isBackgroundActive(): boolean {
@@ -86,29 +86,6 @@ function scheduleEnsure(ctx: common.UIAbilityContext, delayMs: number): void {
   }, delayMs);
 }
 
-function startUpdateTimer(ctx: common.UIAbilityContext): void {
-  if (updateTimer >= 0) {
-    clearInterval(updateTimer);
-    updateTimer = -1;
-  }
-  if (bgModes.indexOf('dataTransfer') < 0) {
-    return; // dataTransfer 才要求定期 update
-  }
-  updateTimer = setInterval(() => {
-    if (!bgActive) {
-      return;
-    }
-    backgroundTaskManager.updateBackgroundRunning(ctx, bgModes)
-      .then(() => {
-        hilog.info(0x0000, TAG, '长时任务 update 成功');
-      })
-      .catch((e: BusinessError) => {
-        hilog.warn(0x0000, TAG, '长时任务 update 失败 code=%{public}d msg=%{public}s',
-          e.code, e.message);
-      });
-  }, 300000);
-}
-
 function registerListeners(ctx: common.UIAbilityContext): void {
   if (listenersReady) {
     return;
@@ -163,7 +140,6 @@ function startChain(ctx: common.UIAbilityContext, index: number): void {
           hilog.info(0x0000, TAG,
             '长时任务已启动 modes=%{public}s id=%{public}d',
             JSON.stringify(modes), bgTaskId);
-          startUpdateTimer(ctx);
         })
         .catch((e: BusinessError) => {
           hilog.error(0x0000, TAG,
@@ -194,7 +170,6 @@ export function ensureBackgroundTask(ctx: common.UIAbilityContext): void {
         hilog.info(0x0000, TAG,
           '已有长时任务在运行 id=%{public}d modes=%{public}s',
           bgTaskId, JSON.stringify(bgModes));
-        startUpdateTimer(ctx);
         return;
       }
       startChain(ctx, 0);
@@ -207,10 +182,6 @@ export function ensureBackgroundTask(ctx: common.UIAbilityContext): void {
 
 export function stopBackgroundTask(ctx: common.UIAbilityContext): void {
   clearRetry();
-  if (updateTimer >= 0) {
-    clearInterval(updateTimer);
-    updateTimer = -1;
-  }
   if (!bgActive) {
     return;
   }

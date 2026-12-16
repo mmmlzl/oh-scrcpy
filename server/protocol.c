@@ -242,6 +242,35 @@ int proto_send_audio_config(int fd, uint32_t sample_rate, uint32_t channels,
     return rc;
 }
 
+int proto_build_display_info(uint32_t width, uint32_t height,
+                             uint32_t rotation, uint8_t **out_buf,
+                             uint32_t *out_len)
+{
+    uint8_t payload[12];
+
+    if (out_buf == NULL || out_len == NULL)
+        return -EINVAL;
+
+    put_u32be(payload, width);
+    put_u32be(payload + 4, height);
+    put_u32be(payload + 8, rotation);
+    return proto_pack(PROTO_PKT_DISPLAY_INFO, payload, 12u, out_buf, out_len);
+}
+
+int proto_send_display_info(int fd, uint32_t width, uint32_t height,
+                            uint32_t rotation)
+{
+    uint8_t *buf = NULL;
+    uint32_t len = 0;
+    int rc = proto_build_display_info(width, height, rotation, &buf, &len);
+
+    if (rc != 0)
+        return rc;
+    rc = proto_send_all(fd, buf, len);
+    proto_free(buf);
+    return rc;
+}
+
 int proto_build_audio_frame(uint32_t flags, uint64_t pts_ms,
                             const uint8_t *data, uint32_t len,
                             uint8_t **out_buf, uint32_t *out_len)
