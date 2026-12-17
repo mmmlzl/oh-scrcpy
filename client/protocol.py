@@ -19,9 +19,10 @@ Packet types:
                       raw PCM S16LE data.
     0x06 DISPLAY_INFO u32 width, u32 height, u32 rotation (0..3,
                       NativeDisplayManager_Rotation). 显示逻辑尺寸与
-                      旋转角；随会话开始（0x02 之后）发送，屏幕旋转时
-                      重发。编码流尺寸不变（正方形画布），客户端据此
-                      裁剪/转正画面并旋转窗口。
+                      绝对旋转角；随会话开始（0x02 之后）发送，屏幕旋转时
+                      重发。编码流尺寸不变（正方形画布）。采集带的方向以
+                      会话起始方向为准，SessionRunner 把首个 0x06 的旋转角
+                      作为基线归一成相对旋转角再交给解码器裁剪/转正与旋窗。
     0x10 CONTROL      u8 cmd, then:
                         TOUCH_*: f32 x, f32 y   (normalized 0..1)
                         KEY_*:   u32 key code

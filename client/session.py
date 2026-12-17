@@ -116,6 +116,9 @@ class RemoteSession(object):
         self.opened_mono = time.monotonic()
         self.rx_bytes = 0
         self.video_frames = 0
+        # 本会话首个 0x06 的绝对显示旋转角（0..3），作为画布起始方向基线；
+        # 挂在会话对象上：旧接收线程超时 join 后迟到的 0x06 不会污染新会话。
+        self.display_rot0 = None
 
     def send(self, data):
         with self.lock:
@@ -167,7 +170,11 @@ class SessionHooks(object):
         pass
 
     def on_display_info(self, width, height, rotation):
-        """显示逻辑尺寸与旋转角（0x06）。"""
+        """显示逻辑尺寸与旋转角（0x06）。
+
+        rotation 为**相对会话起始显示方向**的旋转（0..3，由 SessionRunner
+        从设备绝对显示旋转角归一）：采集画布的“带”方向在会话起始时固定。
+        """
         pass
 
     def on_video_reset(self):
@@ -369,14 +376,14 @@ class SessionRunner(object):
                 if pkt.type == protocol.PKT_VIDEO_FRAME:
                     session.video_frames += 1
                 try:
-                    self._dispatch(pkt)
+                    self._dispatch(pkt, session)
                 except protocol.ProtocolError as exc:
                     log.error("控制/视频包处理失败: %s", exc)
                 except Exception:  # noqa: BLE001 - hooks must not kill rx
                     log.exception("包处理钩子异常（已忽略）")
         session.connected = False
 
-    def _dispatch(self, pkt):
+    def _dispatch(self, pkt, session=None):
         if pkt.type == protocol.PKT_HEARTBEAT:
             self._on_heartbeat(pkt.payload)
             return
@@ -413,8 +420,21 @@ class SessionRunner(object):
             width, height, rotation = protocol.Protocol.parse_display_info(
                 pkt.payload
             )
-            log.info("收到显示信息: %dx%d rot=%d", width, height, rotation)
-            self.hooks.on_display_info(width, height, rotation)
+            rotation &= 3
+            if session is None:
+                session = self._session
+            rot0 = rotation
+            rel = rotation
+            if session is not None:
+                if session.display_rot0 is None:
+                    session.display_rot0 = rotation
+                rot0 = session.display_rot0
+                rel = (rotation - rot0) & 3
+            log.info(
+                "收到显示信息: %dx%d rot=%d（会话起始 rot=%d，相对 rot=%d）",
+                width, height, rotation, rot0, rel,
+            )
+            self.hooks.on_display_info(width, height, rel)
             return
         log.warning("未知包类型 0x%02x（payload %d B），已忽略",
                     pkt.type, len(pkt.payload))

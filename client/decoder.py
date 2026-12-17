@@ -92,9 +92,11 @@ def find_ffmpeg(explicit=None):
 def _compute_view(fw, fh, disp):
     """按显示信息 (disp_w, disp_h, rot) 从编码帧中取出可见内容区域。
 
-    正方形画布模式下编码帧恒为 max(w,h)²：竖屏内容正立于中间竖带；
-    横屏内容旋转后置于中间竖带。rot 取 NativeDisplayManager_Rotation
-    枚举值 0..3（0/1/2/3 = 0/90/180/270°）。
+    正方形画布模式下编码帧恒为 max(w,h)²：画布中央是采集带，带的方向由
+    会话起始（采集创建时）的显示方向决定——起始竖屏为中间竖带，起始横屏
+    为中间横带；当前显示内容在带内按相对会话起始的旋转角摆放。
+    rot 取 0..3（0/90/180/270°；会话层已相对会话起始归一，起始竖屏时即
+    设备的绝对显示旋转角）。
     返回 (x, y, w, h, k)：裁剪矩形与转正所需的旋转（k 同 np.rot90：
     1=逆时针 90°，2=180°，3=顺时针 90°）；帧已是显示尺寸且 rot=0 时
     返回 None。disp 为空/非法时也返回 None（旧行为：不裁剪不旋转）。
@@ -111,8 +113,10 @@ def _compute_view(fw, fh, disp):
         x = max(0, (fw - dw) // 2)
         y = max(0, (fh - dh) // 2)
         return (x, y, min(dw, fw), min(dh, fh), rot)
-    # rot=1/3（90°/270°）：实测 rot=3 横屏时内容在竖带内顺时针转了 90°
-    # （即旋转方向与 display rotation 相反），顺时针转回 rot*90° 恢复正立。
+    # rot=1/3（90°/270°）：带内内容按相对起始的旋转角摆成转置方向
+    # （实测起始竖屏 0→3：竖带内内容顺时针 90°，即旋转方向与 display
+    # rotation 相反），顺时针转回 rot*90° 恢复正立；起始横屏时带为横带，
+    # 裁 (dh, dw) 居中矩形 + 同一 k 公式同样成立。
     x = max(0, (fw - dh) // 2)
     y = max(0, (fh - dw) // 2)
     w = min(dh, fw)
@@ -506,6 +510,9 @@ class PyAvDecoder(object):
             return frame.to_ndarray(format="bgr24")
         x, y, w, h, k = view
         if frame.format.name == "yuv420p":
+            fast = self._fast_scale_band(frame, (x, y, w, h, k), target)
+            if fast is not None:
+                return fast
             cropped = self._yuv_crop_rotate(frame, x, y, w, h, k)
             if target is not None and (cropped.width, cropped.height) != target:
                 # 实测 1260x2720→340x734：LANCZOS 38ms/帧（26fps）低于设备
@@ -552,6 +559,44 @@ class PyAvDecoder(object):
         arr[oh:oh + oh // 4] = u2.reshape(-1, ow)
         arr[oh + oh // 4:] = v2.reshape(-1, ow)
         return self._av.VideoFrame.from_ndarray(arr, format="yuv420p")
+
+    def _fast_scale_band(self, frame, view, target):
+        """整幅 AREA 缩到显示尺度后再取显示带并旋转。
+
+        全分辨率 YUV 裁剪/旋转要多份整帧拷贝（横屏 rot3 2720² 实测 ~19ms/帧），
+        直播 57~60fps 时接收线程吞吐掉到 ~40fps 导致积压跳帧；改成先缩放后，
+        只在 ≤1MB 的小 BGR 上取带/旋转（实测 ~2.5ms）。仅在缩小且整幅缩放
+        结果不超过源像素一半时启用，放大或接近原尺寸仍走原路径。
+        """
+        if target is None:
+            return None
+        tw, th = int(target[0]), int(target[1])
+        x, y, w, h, k = view
+        fw, fh = frame.width, frame.height
+        s = max(tw, th) / float(max(w, h))
+        if s >= 1.0:
+            return None
+        out_w = max(2, int(round(fw * s))) & ~1
+        out_h = max(2, int(round(fh * s))) & ~1
+        if out_w * out_h * 2 > fw * fh:
+            return None
+        small = frame.reformat(
+            width=out_w, height=out_h, format="bgr24",
+            interpolation="AREA",
+        ).to_ndarray()
+        sx = int(round(x * out_w / float(fw)))
+        sy = int(round(y * out_h / float(fh)))
+        sw = max(1, int(round(w * out_w / float(fw))))
+        sh = max(1, int(round(h * out_h / float(fh))))
+        band = np.ascontiguousarray(small[sy:sy + sh, sx:sx + sw])
+        if k:
+            band = _rot_bgr(band, k)
+        if (band.shape[1], band.shape[0]) != (tw, th):
+            down = tw < band.shape[1] or th < band.shape[0]
+            band = cv2.resize(
+                band, (tw, th),
+                interpolation=cv2.INTER_AREA if down else cv2.INTER_LINEAR)
+        return band
 
     def get_frame(self):
         with self._frame_lock:

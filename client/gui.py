@@ -5,7 +5,8 @@
   - 主窗口（控制面板）：设备无线地址 + USB 目标、投屏一键启停（部署/
     拉起手机端服务并连接，停止时一并结束会话与控制）、投屏窗设置、
     音频控制、运行日志、状态灯；深色主题 + 自定义标题栏，
-    「–」收进系统托盘；鼠标侧键全局切换两窗显隐
+    「–」收进系统托盘；鼠标侧键全局切换隐藏/恢复（按隐藏前原样恢复两窗），
+    两窗都没开时只切换托盘图标
   - 投屏窗口（独立浮动小窗）：无边框、常置顶、透明度可调；画面触摸/
     键盘直通（F1~F5 特殊键）、Alt 拖动、边缘缩放、F11 全屏、F12 截图
   - 设置记忆：output/gui_settings.json（含两窗口几何/透明度/置顶）
@@ -674,6 +675,7 @@ class VideoWindow(QWidget):
 
     常置顶（控制台可关）；Alt+F4 只隐藏不断会话；显隐由控制台按钮、
     托盘菜单与鼠标侧键统一控制。帧泵在主窗口里，隐藏时跳过像素转换。
+    （侧键：按隐藏前各窗口是否可见原样恢复；两窗都没开时只切换托盘图标）
     """
 
     shot_requested = Signal()
@@ -849,6 +851,10 @@ class MainWindow(QMainWindow):
         self._auto_bitrate_pending_down = None  # (降档前 eff, 降档前 p50)
         self.tray = None
         self._closing = False
+        # 侧键/「–」隐藏后等待原样恢复：记录隐藏前主控、投屏窗（_video_was_visible）
+        # 是否可见；两窗都没开时只切换托盘图标
+        self._hidden_pending = False
+        self._main_was_visible = False
         self._mouse_watcher = None
         # 未聚焦滚轮：钩子线程只读这个不可变元组 (hwnd, x0, y0, x1, y1)
         self._wheel_hook_state = None
@@ -1535,6 +1541,7 @@ class MainWindow(QMainWindow):
     def _show_video(self):
         if self.video_window is None:
             return
+        self._hidden_pending = False
         self.video_window.show()
         self.video_window.raise_()
         self.video_window.activateWindow()
@@ -1591,7 +1598,9 @@ class MainWindow(QMainWindow):
         # 失败计数不在这里清零：会话是否健康在断开时评估。
         # 否则「连上后立刻 EOF」的僵尸会话永远清计数，自动拉起不会触发。
         self.video_window.set_placeholder("")
-        self._show_video()
+        # 待恢复（侧键/「–」隐藏中）不弹窗：连接照常，侧键恢复时再显示
+        if not self._hidden_pending:
+            self._show_video()
         self._update_wheel_hook_state()
         self._adapt_reset(kind)
         self._sync_buttons()
@@ -1775,14 +1784,30 @@ class MainWindow(QMainWindow):
             self._hide_video_window()
             self._sync_buttons()
 
+    def _tray_popup_visible(self):
+        # 两窗隐藏（含待恢复、仅托盘图标状态）时不弹气泡，静默重连
+        return bool(self.isVisible() or (
+            self.video_window is not None and self.video_window.isVisible()))
+
     def _on_tray_msg(self, title, msg):
         now = time.monotonic()
         if now - self._last_tray_msg < 30.0:
             return
+        if self.tray is None or not self._tray_popup_visible():
+            return
         self._last_tray_msg = now
-        if self.tray is not None:
-            self.tray.showMessage(
-                title, str(msg)[:180], QSystemTrayIcon.Information, 5000)
+        if (self._want_session and not self._session_connected
+                and not self._stopping):
+            title = title + "（点击取消重连）"
+        self.tray.showMessage(
+            title, str(msg)[:180], QSystemTrayIcon.Information, 5000)
+
+    def _on_tray_message_clicked(self):
+        # 气泡点击只在断线重连中有意义：停止重连/自动拉起，不关闭手机端 App
+        if (not self._want_session or self._session_connected
+                or self._stopping or self._closing):
+            return
+        self._cancel_reconnect()
 
     # ------------------------------------------------------------------
     # system tray / global side buttons
@@ -1823,6 +1848,7 @@ class MainWindow(QMainWindow):
         menu.addAction(quit_action)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_activated)
+        self.tray.messageClicked.connect(self._on_tray_message_clicked)
         self.tray.show()
 
     def _sync_tray_menu(self):
@@ -1837,8 +1863,9 @@ class MainWindow(QMainWindow):
     def _apply_tray_visibility(self):
         if self.tray is None or self._closing:
             return
-        want = self.isVisible() or (
-            self.video_window is not None and self.video_window.isVisible())
+        # 仅「隐藏待恢复」时随窗隐藏；其余时候保持可见（任一窗口可见，
+        # 或两窗都没开时的常驻入口）
+        want = not self._hidden_pending
         if self.tray.isVisible() != want:
             self.tray.setVisible(want)
 
@@ -1867,6 +1894,7 @@ class MainWindow(QMainWindow):
         self._sync_tray_menu()
 
     def _show_main_window(self, foreground=True):
+        self._hidden_pending = False
         if self.isMinimized() or not self.isVisible():
             # 侧键唤回时不抢前台：普通层出现，投屏窗保持置顶
             self.setAttribute(Qt.WA_ShowWithoutActivating, not foreground)
@@ -1887,30 +1915,56 @@ class MainWindow(QMainWindow):
         if self.tray is None:
             self.showMinimized()
             return
-        self.hide()
+        video_visible = (
+            self.video_window is not None and self.video_window.isVisible())
+        if video_visible:
+            # 投屏窗还开着：只收主控，投屏窗与托盘照旧（不进待恢复）
+            self.hide()
+            log.info("主控已隐藏（投屏窗仍显示，托盘图标保留）")
+        else:
+            # 两窗全隐：进入待恢复，托盘随之隐藏，侧键可原样唤回主控
+            self._hidden_pending = True
+            self._main_was_visible = self.isVisible()
+            self._video_was_visible = False
+            self.hide()
+            log.info("主控已隐藏（两窗全不可见，托盘图标同步隐藏）；"
+                     "鼠标侧键可原样唤回")
         self._sync_tray_menu()
-        log.info("主控已隐藏（两窗全不可见时托盘图标同步隐藏），"
-                 "鼠标侧键可唤回")
 
     def _toggle_windows_visibility(self):
         main_visible = self.isVisible()
         video_visible = (
             self.video_window is not None and self.video_window.isVisible())
-        if main_visible or video_visible:
-            log.info("侧键切换：隐藏两窗（投屏窗此前%s）",
-                     "可见" if video_visible else "已隐藏")
+        tray_visible = self.tray is not None and self.tray.isVisible()
+        if main_visible or video_visible or tray_visible:
+            log.info("侧键切换：隐藏（主控%s，投屏窗%s，托盘%s）",
+                     "可见" if main_visible else "已隐藏",
+                     "可见" if video_visible else "已隐藏",
+                     "可见" if tray_visible else "已隐藏")
+            self._hidden_pending = True
+            self._main_was_visible = main_visible
             self._video_was_visible = video_visible
             if video_visible:
                 if self.video_window.isFullScreen():
                     self.video_window.exit_fullscreen()
                 self.video_window.hide()
-            self.hide()
-        else:
-            log.info("侧键切换：唤回窗口（主控可见不抢焦点，投屏窗%s）",
-                     "恢复" if self._video_was_visible else "保持隐藏")
-            self._show_main_window(foreground=False)
-            if self._video_was_visible and self.video_window is not None:
+            if main_visible:
+                self.hide()
+        elif self._hidden_pending:
+            main_was = self._main_was_visible
+            video_was = self._video_was_visible
+            self._hidden_pending = False
+            self._main_was_visible = False
+            self._video_was_visible = False
+            log.info("侧键切换：恢复（主控%s，投屏窗%s）",
+                     "恢复" if main_was else "保持隐藏",
+                     "恢复" if video_was else "保持隐藏")
+            if main_was:
+                self._show_main_window(foreground=False)
+            if video_was and self.video_window is not None:
                 self._show_video()
+        else:
+            log.info("侧键切换：无可见窗口与托盘，忽略")
         self._sync_tray_menu()
 
     def mousePressEvent(self, event):
@@ -2170,6 +2224,33 @@ class MainWindow(QMainWindow):
 
         self._bg(work)
 
+    def _cancel_reconnect(self):
+        """托盘气泡点击：停止重连与自动 aa start，不关闭手机端 App。"""
+        if (self._busy or self._stopping or not self._want_session
+                or self._session_connected):
+            return
+        log.info("已取消重连（保持手机端 App 运行，点「启动投屏」可重新连接）")
+        self._want_session = False
+        self._session_connected = False
+        self._adapt_clear()
+        self._stopping = True
+        if self.stop_event is not None:
+            self.stop_event.set()
+        self._video_was_visible = False
+        self._hide_video_window()
+        self._update_wheel_hook_state()
+        self.video_window.set_placeholder("已取消重连")
+        self._set_link_state("idle", "已取消重连")
+        self._set_busy(True)
+        runner_thread = self.runner_thread
+
+        def work():
+            if runner_thread is not None and runner_thread.is_alive():
+                runner_thread.join(timeout=5.0)
+            self.bridge.stopped.emit(True, "已取消重连")
+
+        self._bg(work)
+
     def _on_stopped(self, ok, message):
         self._set_busy(False)
         self.bridge.log.emit(("[server] " if ok else "[server][ERROR] ") + message)
@@ -2181,8 +2262,10 @@ class MainWindow(QMainWindow):
             self.runner = None
             self.stop_event = None
             self.runner_thread = None
-        self._set_link_state("idle" if ok else "error",
-                             "已停止" if ok else "停止失败")
+        self._set_link_state(
+            "idle" if ok else "error",
+            "已取消重连" if (ok and message == "已取消重连")
+            else ("已停止" if ok else "停止失败"))
         self._sync_buttons()
 
     # ------------------------------------------------------------------
@@ -2328,7 +2411,7 @@ class MainWindow(QMainWindow):
         self._pending_source_size = (width, height)
 
     def on_display_info(self, width, height, rotation):
-        """0x06 显示信息（接收线程）：显示逻辑尺寸 + 旋转角。"""
+        """0x06 显示信息（接收线程）：显示逻辑尺寸 + 相对会话起始的旋转角。"""
         if width <= 0 or height <= 0:
             return
         self._display_info = (width, height, rotation)
@@ -2389,10 +2472,20 @@ class MainWindow(QMainWindow):
         pending = self._pending_source_size
         if pending is not None:
             self._pending_source_size = None
-            self._sync_source_size(pending[0], pending[1])
+            if pending[0] == pending[1] and self._display_info is None:
+                # 方形画布 0x02（follow_display）：显示逻辑尺寸紧随 0x06 到达，
+                # 不拿方形编码尺寸去旋窗口/定尺寸
+                pass
+            else:
+                self._sync_source_size(pending[0], pending[1])
         if self._video_auto_size_pending:
             with self._stats_lock:
                 fw, fh = self._frame_w, self._frame_h
+            disp = self._display_info
+            if disp is not None:
+                fw, fh = disp[0], disp[1]
+            elif fw == fh:
+                fw = 0  # 方形画布等 0x06 显示尺寸再定窗
             if fw > 0 and fh > 0:
                 self._video_auto_size_pending = False
                 self._auto_size_video_window(fw, fh)
